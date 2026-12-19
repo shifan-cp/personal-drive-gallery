@@ -47,7 +47,6 @@ function testEnvironment() {
           const fileLikes = [...likes.values()].filter(like => like.fileId === fileId);
           return {
             likeCount: fileLikes.length,
-            isFavorite: fileLikes.some(like => like.isAdmin) ? 1 : 0,
             likedByMe: fileLikes.some(like => like.userId === userId) ? 1 : 0
           };
         },
@@ -62,7 +61,6 @@ function testEnvironment() {
             results: [...byFile.entries()].map(([fileId, fileLikes]) => ({
               fileId,
               likeCount: fileLikes.length,
-              isFavorite: fileLikes.some(like => like.isAdmin) ? 1 : 0,
               likedByMe: fileLikes.some(like => like.userId === userId) ? 1 : 0
             }))
           };
@@ -93,7 +91,7 @@ async function call(path, { method = "GET", email, body } = {}, env) {
   }), env);
 }
 
-test("likes are per viewer and only administrator likes add shared favourites", async () => {
+test("likes are per viewer", async () => {
   const { env } = testEnvironment();
   assert.equal((await call("/api/likes", {}, env)).status, 401);
 
@@ -106,7 +104,6 @@ test("likes are per viewer and only administrator likes add shared favourites", 
   assert.deepEqual(await viewerLike.json(), {
     fileId: "media_1",
     likeCount: 1,
-    isFavorite: false,
     likedByMe: true
   });
 
@@ -121,7 +118,6 @@ test("likes are per viewer and only administrator likes add shared favourites", 
     likes: [{
       fileId: "media_1",
       likeCount: 1,
-      isFavorite: false,
       likedByMe: false
     }]
   });
@@ -133,7 +129,6 @@ test("likes are per viewer and only administrator likes add shared favourites", 
   assert.deepEqual(await adminLike.json(), {
     fileId: "media_1",
     likeCount: 2,
-    isFavorite: true,
     likedByMe: true
   });
 
@@ -144,7 +139,6 @@ test("likes are per viewer and only administrator likes add shared favourites", 
   assert.deepEqual(await viewerUnlike.json(), {
     fileId: "media_1",
     likeCount: 1,
-    isFavorite: true,
     likedByMe: false
   });
 
@@ -155,7 +149,6 @@ test("likes are per viewer and only administrator likes add shared favourites", 
   assert.deepEqual(await adminUnlike.json(), {
     fileId: "media_1",
     likeCount: 0,
-    isFavorite: false,
     likedByMe: false
   });
 });

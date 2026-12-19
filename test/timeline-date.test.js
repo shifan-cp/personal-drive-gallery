@@ -6,6 +6,7 @@ import {
   formatFileSize,
   timelineDayKey,
   timelineMonthKey,
+  filterPhotosByMediaType,
   filterPhotosByTimelineDate,
   mediaTimelineDate,
   sortPhotosByMediaDate,
@@ -92,6 +93,16 @@ test("prefers capture time, then modified time, then creation time", () => {
   ]);
   assert.equal(mediaTimelineDate(sorted[0]), "2026-08-31T10:00:00.000Z");
   assert.equal(mediaTimelineDate(sorted[2]), "2024-03-01T10:00:00.000Z");
+});
+
+test("filters media as all, photos, or videos", () => {
+  const photos = [
+    { name: "photo.jpg", mimeType: "image/jpeg" },
+    { name: "video.mp4", mimeType: "video/mp4" }
+  ];
+  assert.deepEqual(filterPhotosByMediaType(photos, "all"), photos);
+  assert.deepEqual(filterPhotosByMediaType(photos, "photo").map(photo => photo.name), ["photo.jpg"]);
+  assert.deepEqual(filterPhotosByMediaType(photos, "video").map(photo => photo.name), ["video.mp4"]);
 });
 
 test("filters media by India-local month or year", () => {

@@ -47,6 +47,12 @@ export function filterPhotosByTimelineDate(items, filterType, filterValue) {
   });
 }
 
+export function filterPhotosByMediaType(items, mediaType) {
+  if (mediaType === "photo") return items.filter(photo => photo.mimeType?.startsWith("image/"));
+  if (mediaType === "video") return items.filter(photo => photo.mimeType?.startsWith("video/"));
+  return items;
+}
+
 export function availableTimelineMonths(items) {
   return [...new Set(items
     .map(mediaTimelineDate)

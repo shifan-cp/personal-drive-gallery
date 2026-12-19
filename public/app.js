@@ -3,6 +3,7 @@ import {
   availableTimelineYears,
   formatFileSize,
   formatTimelineDate,
+  filterPhotosByMediaType,
   filterPhotosByTimelineDate,
   mediaTimelineDate,
   sortPhotosByMediaDate,
@@ -14,12 +15,13 @@ import {
 
 const app = document.querySelector("#app");
 const DATE_CACHE_KEY = "little-moments.capture-dates.v1";
+const HOVER_VOLUME_KEY = "little-moments.hover-volume.v1";
 const AUTO_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 let photos = [];
 let visiblePhotos = [];
 let dateFilterType = "all";
 const dateFilterValues = { month: "", year: "" };
-let activeAlbum = "all";
+let mediaFilterType = "all";
 let currentIndex = 0;
 let dateScanFailureCount = 0;
 let embeddedDateFallbackCount = 0;
@@ -28,9 +30,22 @@ let galleryLoadInProgress = false;
 let lastGalleryLoadAt = 0;
 let galleryRefreshError = "";
 let galleryUser = null;
+const mediaRotations = new Map();
+let hoverPreviewVolume = readHoverPreviewVolume();
 
 function escapeHtml(value = "") {
   return String(value).replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+}
+function readHoverPreviewVolume() {
+  try {
+    const saved = localStorage.getItem(HOVER_VOLUME_KEY);
+    if (saved === null) return 0.5;
+    const volume = Number(saved);
+    return Number.isFinite(volume) && volume >= 0 && volume <= 1 ? volume : 0.5;
+  } catch (error) {
+    console.warn("Could not read the hover-preview volume setting", error);
+    return 0.5;
+  }
 }
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -153,15 +168,21 @@ function dateFilterMarkup() {
     </label>
   </div>`;
 }
+function mediaFilterMarkup() {
+  return `<div class="media-filter" role="group" aria-label="Filter by media type">
+    <button class="media-filter-option" type="button" data-media-filter="all"${mediaFilterType === "all" ? ' aria-pressed="true"' : ' aria-pressed="false"'}>All</button>
+    <button class="media-filter-option" type="button" data-media-filter="photo"${mediaFilterType === "photo" ? ' aria-pressed="true"' : ' aria-pressed="false"'}>Photos</button>
+    <button class="media-filter-option" type="button" data-media-filter="video"${mediaFilterType === "video" ? ' aria-pressed="true"' : ' aria-pressed="false"'}>Video</button>
+  </div>`;
+}
 function renderTimelineContent() {
   const dateFilteredPhotos = filterPhotosByTimelineDate(
     photos,
     dateFilterType,
     dateFilterValues[dateFilterType] || ""
   );
-  const filteredPhotos = activeAlbum === "favorites"
-    ? dateFilteredPhotos.filter(photo => photo.isFavorite)
-    : dateFilteredPhotos;
+  const mediaFilteredPhotos = filterPhotosByMediaType(dateFilteredPhotos, mediaFilterType);
+  const filteredPhotos = mediaFilteredPhotos;
   const photoIndexById = new Map(filteredPhotos.map((photo, index) => [photo.id, index]));
   const groups = groupByMonth(filteredPhotos);
   const monthsHtml = groups.map(([key, monthPhotos]) => {
@@ -177,18 +198,20 @@ function renderTimelineContent() {
         <div class="grid">${dayPhotos.map(p => {
           const index = photoIndexById.get(p.id);
           const isVideo = p.mimeType.startsWith("video/");
-          return `<div class="photo-card" data-photo-id="${escapeHtml(p.id)}">
+          return `<div class="photo-card${isVideo ? " has-hover-player" : ""}" data-photo-id="${escapeHtml(p.id)}">
             <div class="photo-visual">
               <button class="photo" data-index="${index}" aria-label="Open ${escapeHtml(p.name)}">
                 <span class="thumb-wrap">
                   <img class="photo-thumbnail" src="${mediaUrl(p, true)}" alt="" loading="lazy" />
-                  ${isVideo ? `<video class="hover-video-preview" src="${mediaUrl(p)}" poster="${mediaUrl(p, true)}" muted loop playsinline preload="none" aria-hidden="true"></video>` : ""}
-                  ${isVideo ? '<span class="video-tag">▶ Video</span>' : ""}
                 </span>
               </button>
+              ${isVideo ? `<button class="hover-preview-button" type="button" aria-label="Preview ${escapeHtml(p.name)}">▶ Preview</button>` : ""}
+              ${isVideo ? `<span class="hover-player-popup"><button class="hover-player-close" type="button" aria-label="Close preview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg></button><video class="hover-video-preview" src="${mediaUrl(p)}" poster="${mediaUrl(p, true)}" playsinline preload="none" data-width="${p.width || 0}" data-height="${p.height || 0}"></video><a class="hover-player-download" href="${mediaUrl(p)}?download=1" download="${escapeHtml(p.name)}" aria-label="Download ${escapeHtml(p.name)}">Download</a></span>` : ""}
+              <a class="card-download" href="${mediaUrl(p)}?download=1" download="${escapeHtml(p.name)}" aria-label="Download ${escapeHtml(p.name)}" title="Download"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11m0 0 4-4m-4 4-4-4M5 17v3h14v-3" /></svg></a>
             </div>
             <button class="photo-details" data-index="${index}" aria-label="Open ${escapeHtml(p.name)}">
               <span class="photo-name">${escapeHtml(p.name)}</span>
+              <span class="photo-size">${escapeHtml(formatFileSize(p.sizeBytes))}</span>
               <time class="photo-time"${mediaTimelineDate(p) ? ` datetime="${escapeHtml(mediaTimelineDate(p))}"` : ""}>${escapeHtml(photoTimeLabel(p))}</time>
               ${p.likeCount > 0 ? `<span class="photo-like-count" aria-label="${p.likeCount} likes"><span aria-hidden="true">♥</span> ${p.likeCount}</span>` : ""}
             </button>
@@ -202,30 +225,94 @@ function renderTimelineContent() {
   if (!galleryContent) return;
   galleryContent.innerHTML = filteredPhotos.length
     ? monthsHtml
-    : activeAlbum === "favorites"
-    ? '<div class="empty">No favourites match this date filter yet.</div>'
     : photos.length
-      ? '<div class="empty">No photos or videos match this date filter.</div>'
+      ? '<div class="empty">No photos or videos match these filters.</div>'
       : '<div class="empty">No images or videos were found in the connected Drive folder.</div>';
   const momentCount = document.querySelector("#moment-count");
   if (momentCount) {
     momentCount.textContent = `${filteredPhotos.length} ${filteredPhotos.length === 1 ? "moment" : "moments"}`;
   }
-  const canHoverPreview = window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+  galleryContent.querySelectorAll(".photo-card").forEach(card => {
+    const preview = card.querySelector(".hover-video-preview");
+    if (!preview) return;
+    const popup = card.querySelector(".hover-player-popup");
+    const previewButton = card.querySelector(".hover-preview-button");
+    const closeButton = card.querySelector(".hover-player-close");
+    const closePreview = () => {
+      card.classList.remove("hover-player-active");
+      if (previewButton) previewButton.style.display = "";
+      preview.pause();
+      if (preview.readyState > 0) preview.currentTime = 0;
+    };
+    const openPreview = () => {
+      document.querySelectorAll(".photo-card.hover-player-active").forEach(activeCard => {
+        if (activeCard === card) return;
+        activeCard.classList.remove("hover-player-active");
+        const activePreview = activeCard.querySelector(".hover-video-preview");
+        activePreview?.pause();
+        if (activePreview?.readyState > 0) activePreview.currentTime = 0;
+        const activeButton = activeCard.querySelector(".hover-preview-button");
+        if (activeButton) activeButton.style.display = "";
+      });
+      card.classList.add("hover-player-active");
+      if (previewButton) previewButton.style.display = "none";
+      sizeHoverPlayer();
+      preview.volume = hoverPreviewVolume;
+      preview.muted = hoverPreviewVolume === 0;
+      preview.controls = true;
+      preview.play().catch(error => {
+        if (error.name === "NotAllowedError") {
+          const status = document.querySelector("#preview-audio-status");
+          if (status) status.textContent = "Your browser blocked hover audio. Adjust the volume control, then preview again.";
+        } else if (error.name !== "AbortError") {
+          console.warn("Could not play the thumbnail preview", error);
+        }
+      });
+    };
+    const sizeHoverPlayer = () => {
+      if (!popup) return;
+      const sourceWidth = Number(preview.dataset.width) || 0;
+      const sourceHeight = Number(preview.dataset.height) || 0;
+      if (!sourceWidth || !sourceHeight) return;
+
+      const sourceRatio = sourceWidth / sourceHeight;
+      const maxWidth = Math.min(window.innerWidth * 0.62, 680);
+      const maxHeight = Math.min(window.innerHeight * 0.70, 620);
+      let width = sourceRatio >= 1 ? 660 : 404;
+      let height = width / sourceRatio;
+
+      if (height > maxHeight) {
+        height = maxHeight;
+        width = height * sourceRatio;
+      }
+      width = Math.max(260, Math.min(width, maxWidth));
+      height = Math.min(height, maxHeight);
+      popup.style.width = `${Math.round(width)}px`;
+      popup.style.height = `${Math.round(height)}px`;
+    };
+    previewButton?.addEventListener("click", event => {
+      event.stopPropagation();
+      openPreview();
+    });
+    closeButton?.addEventListener("click", event => {
+      event.stopPropagation();
+      closePreview();
+    });
+    popup?.addEventListener("click", event => event.stopPropagation());
+    preview.addEventListener("click", event => event.stopPropagation());
+    document.addEventListener("click", event => {
+      if (!card.classList.contains("hover-player-active")) return;
+      if (popup?.contains(event.target) || previewButton?.contains(event.target)) return;
+      closePreview();
+    });
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape" && card.classList.contains("hover-player-active")) {
+        closePreview();
+      }
+    });
+  });
   galleryContent.querySelectorAll(".photo, .photo-details").forEach(button => {
     const preview = button.querySelector(".hover-video-preview");
-    if (canHoverPreview && preview) {
-      button.addEventListener("mouseenter", () => {
-        const playback = preview.play();
-        playback.catch(error => {
-          if (error.name !== "AbortError") console.warn("Could not play the thumbnail preview", error);
-        });
-      });
-      button.addEventListener("mouseleave", () => {
-        preview.pause();
-        if (preview.readyState > 0) preview.currentTime = 0;
-      });
-    }
     button.addEventListener("click", () => {
       preview?.pause();
       openLightbox(Number(button.dataset.index), filteredPhotos);
@@ -261,12 +348,15 @@ function renderTimeline() {
     <div class="timeline-heading">
       <div><p class="eyebrow">YOUR FAMILY STORY</p><h2>Memory lane</h2></div>
     </div>
-    <nav class="album-tabs" aria-label="Media albums">
-      <button class="album-tab" type="button" data-album="all" aria-current="page">All media</button>
-      <button class="album-tab" type="button" data-album="favorites">Favourites</button>
-    </nav>
     <div class="timeline-tools">
+      ${mediaFilterMarkup()}
       ${dateFilterMarkup()}
+      <label class="preview-audio-control" for="preview-volume">
+        <span>Preview volume</span>
+        <input id="preview-volume" type="range" min="0" max="100" step="5" value="${Math.round(hoverPreviewVolume * 100)}" />
+        <output id="preview-volume-value">${Math.round(hoverPreviewVolume * 100)}%</output>
+      </label>
+      <span class="preview-audio-status" id="preview-audio-status" role="status" aria-live="polite"></span>
       <p class="subtle" id="moment-count"></p>
     </div>
     <div id="gallery-content"></div>
@@ -297,18 +387,31 @@ function renderTimeline() {
       renderTimelineContent();
     });
   }
-  document.querySelectorAll(".album-tab").forEach(button => {
+  document.querySelectorAll(".media-filter-option").forEach(button => {
     button.addEventListener("click", () => {
-      activeAlbum = button.dataset.album;
-      document.querySelectorAll(".album-tab").forEach(tab => {
-        if (tab.dataset.album === activeAlbum) tab.setAttribute("aria-current", "page");
-        else tab.removeAttribute("aria-current");
+      mediaFilterType = button.dataset.mediaFilter;
+      document.querySelectorAll(".media-filter-option").forEach(option => {
+        option.setAttribute("aria-pressed", String(option === button));
       });
       renderTimelineContent();
     });
   });
+  document.querySelector("#preview-volume").addEventListener("input", event => {
+    hoverPreviewVolume = Number(event.target.value) / 100;
+    document.querySelector("#preview-volume-value").value = `${event.target.value}%`;
+    document.querySelector("#preview-audio-status").textContent = "";
+    try {
+      localStorage.setItem(HOVER_VOLUME_KEY, String(hoverPreviewVolume));
+    } catch (error) {
+      console.warn("Could not save the hover-preview volume setting", error);
+    }
+    document.querySelectorAll(".hover-video-preview").forEach(preview => {
+      preview.volume = hoverPreviewVolume;
+      preview.muted = hoverPreviewVolume === 0;
+    });
+  });
   renderTimelineContent();
-  document.querySelector("#refresh").addEventListener("click", loadGallery);
+  document.querySelector("#refresh").addEventListener("click", () => loadGallery(false, true));
   document.querySelector("#manage-access")?.addEventListener("click", showAdminPanel);
   document.querySelector("#logout").addEventListener("click", async () => {
     try { await api("/api/logout", { method:"POST", body:"{}" }); }
@@ -327,10 +430,14 @@ function showAdminPanel() {
   });
 
   async function render(message = "") {
-    let data = { admins: [], viewers: [] };
+    let data = { admins: [], viewers: [], activeCount: 0, deletedCount: 0 };
     let loadError = "";
     try {
-      data = await api("/api/admin/viewers");
+      const [viewers, media] = await Promise.all([
+        api("/api/admin/viewers"),
+        api("/api/admin/media")
+      ]);
+      data = { ...viewers, ...media };
     } catch (error) {
       loadError = error.message;
     }
@@ -354,6 +461,13 @@ function showAdminPanel() {
         <section class="access-list"><h3>Approved viewers</h3><ul>
           ${data.viewers.map(viewer => `<li><span>${escapeHtml(viewer.email)}</span><button class="btn btn-quiet remove-viewer" type="button" data-email="${escapeHtml(viewer.email)}">Remove</button></li>`).join("") || "<li>No viewers added yet</li>"}
         </ul></section>
+        <section class="access-list"><h3>Media database</h3>
+          <p class="subtle">${data.activeCount} active media · ${data.deletedCount} deleted metadata records</p>
+          <div class="media-admin-actions">
+            <button class="btn" id="refetch-media" type="button">Refetch from Drive</button>
+            <button class="btn btn-quiet" id="purge-media" type="button">Delete deleted metadata</button>
+          </div>
+        </section>
       </section>`;
 
     overlay.querySelector("#close-admin").addEventListener("click", () => overlay.remove());
@@ -379,6 +493,25 @@ function showAdminPanel() {
         await render(error.message);
       }
     }));
+    overlay.querySelector("#refetch-media")?.addEventListener("click", async event => {
+      event.target.disabled = true;
+      try {
+        await api("/api/admin/media", { method: "POST", body: JSON.stringify({ action: "refetch" }) });
+        await render("Media metadata refetched from Google Drive.");
+        await loadGallery(false, false);
+      } catch (error) {
+        await render(error.message);
+      }
+    });
+    overlay.querySelector("#purge-media")?.addEventListener("click", async event => {
+      event.target.disabled = true;
+      try {
+        await api("/api/admin/media", { method: "POST", body: JSON.stringify({ action: "purge-deleted" }) });
+        await render("Deleted media metadata removed.");
+      } catch (error) {
+        await render(error.message);
+      }
+    });
   }
   render();
 }
@@ -476,30 +609,39 @@ async function resolveEmbeddedDates(items, batches, showProgress = true) {
     photo.needsEmbeddedDate && photo.captureDateSource === "drive-created"
   ).length;
 }
-async function loadGallery(silent = false) {
+async function loadGallery(silent = false, refresh = false) {
   if (galleryLoadInProgress) return;
   galleryLoadInProgress = true;
   if (!silent) app.innerHTML = `<main class="shell"><div class="loading">Loading your private gallery…</div></main>`;
   try {
     const [data, likesData] = await Promise.all([
-      api("/api/photos"),
+      api(refresh ? `/api/photos?refresh=1&_=${Date.now()}` : `/api/photos?_=${Date.now()}`),
       api("/api/likes")
     ]);
     const nextPhotos = data.photos || [];
-    await resolveEmbeddedDates(nextPhotos, data.dateBatches || [], !silent);
     const likesByFileId = new Map(likesData.likes.map(like => [like.fileId, like]));
     photos = sortPhotosByMediaDate(nextPhotos).map(photo => {
       const like = likesByFileId.get(photo.id);
       return {
         ...photo,
         likeCount: like?.likeCount || 0,
-        likedByMe: Boolean(like?.likedByMe),
-        isFavorite: Boolean(like?.isFavorite)
+        likedByMe: Boolean(like?.likedByMe)
       };
     });
     lastGalleryLoadAt = Date.now();
     galleryRefreshError = "";
     renderTimeline();
+    resolveEmbeddedDates(nextPhotos, data.dateBatches || [], false).then(() => {
+      photos = sortPhotosByMediaDate(nextPhotos).map(photo => {
+        const like = likesByFileId.get(photo.id);
+        return {
+          ...photo,
+          likeCount: like?.likeCount || 0,
+          likedByMe: Boolean(like?.likedByMe)
+        };
+      });
+      renderTimelineContent();
+    }).catch(error => console.error("Could not finish capture-date metadata scan", error));
   } catch (error) {
     if (error.status === 401) {
       galleryUser = null;
@@ -530,14 +672,37 @@ function renderLightbox() {
   const media = video
     ? `<video src="${mediaUrl(p)}" controls autoplay playsinline></video>`
     : `<img src="${mediaUrl(p)}" alt="${escapeHtml(p.name)}" />`;
+  const sourceHeight = Number(p.height) || 0;
+  const qualityOptions = [1080, 720, 480]
+    .filter(height => sourceHeight >= height)
+    .map(height => `<option value="${height}">${height}p</option>`)
+    .join("");
   const layer = document.createElement("div");
   layer.className = "lightbox";
   layer.innerHTML = `
-    <div class="lightbox-top"><span>${escapeHtml(p.name)} · ${currentIndex+1} of ${visiblePhotos.length}</span><div class="lightbox-actions"><button class="btn lightbox-like" id="like-media" type="button" aria-label="${p.likedByMe ? "Unlike" : "Like"} media" aria-pressed="${p.likedByMe}"><span class="like-heart" aria-hidden="true">♥</span><span class="lightbox-like-count">${p.likeCount}</span></button><a class="btn" href="${mediaUrl(p)}?download=1" download="${escapeHtml(p.name)}">Download</a><button class="btn" id="close-lightbox">Close ✕</button><span class="like-status" id="like-status" aria-live="polite"></span></div></div>
-    <div class="lightbox-main"><button class="nav-btn" id="prev" aria-label="Previous">‹</button>${media}<button class="nav-btn" id="next" aria-label="Next">›</button></div>
+    <div class="lightbox-top"><span>${currentIndex+1} of ${visiblePhotos.length}</span><div class="lightbox-actions"><button class="btn lightbox-like" id="like-media" type="button" aria-label="${p.likedByMe ? "Unlike" : "Like"} media" aria-pressed="${p.likedByMe}"><span class="like-heart" aria-hidden="true">♥</span><span class="lightbox-like-count">${p.likeCount}</span></button><button class="btn" id="rotate-media" type="button">Rotate 90°</button>${video && qualityOptions ? `<label class="video-quality"><span>Resolution</span><select id="video-quality"><option value="source">Highest (${sourceHeight}p)</option>${qualityOptions}</select></label>` : ""}<a class="btn" href="${mediaUrl(p)}?download=1" download="${escapeHtml(p.name)}">Download</a><span class="like-status" id="like-status" aria-live="polite"></span></div></div>
+    <div class="lightbox-main"><button class="nav-btn" id="prev" aria-label="Previous">‹</button><div class="lightbox-media-frame">${media}<button class="mobile-lightbox-close" id="mobile-close-lightbox" type="button" aria-label="Close media"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg></button></div><button class="nav-btn" id="next" aria-label="Next">›</button></div>
     <div class="lightbox-bottom">${escapeHtml(photoDateTimeLabel(p))} · ${escapeHtml(formatFileSize(p.sizeBytes))}</div>`;
   document.body.appendChild(layer);
   const close = () => { layer.remove(); document.removeEventListener("keydown", onKey); };
+    const mediaElement = layer.querySelector(".lightbox-main img, .lightbox-main video");
+    const rotationButton = layer.querySelector("#rotate-media");
+    const applyRotation = () => {
+      if (!mediaElement) return;
+      const degrees = mediaRotations.get(p.id) || 0;
+      mediaElement.style.transform = `rotate(${degrees}deg)`;
+    };
+    applyRotation();
+    rotationButton?.addEventListener("click", () => {
+      const degrees = ((mediaRotations.get(p.id) || 0) + 90) % 360;
+      mediaRotations.set(p.id, degrees);
+      applyRotation();
+    });
+    layer.querySelector("#video-quality")?.addEventListener("change", event => {
+      if (!mediaElement) return;
+      const selected = event.target.value;
+      mediaElement.style.maxHeight = selected === "source" ? "78vh" : `${selected}px`;
+    });
   const likeButton = layer.querySelector("#like-media");
   likeButton.addEventListener("click", async () => {
     if (likeButton.disabled) return;
@@ -549,13 +714,8 @@ function renderLightbox() {
       });
       p.likeCount = response.likeCount;
       p.likedByMe = response.likedByMe;
-      p.isFavorite = response.isFavorite;
       if (likeStatus) likeStatus.textContent = "";
       renderTimelineContent();
-      if (galleryUser?.isAdmin && activeAlbum === "favorites" && !p.isFavorite) {
-        close();
-        return;
-      }
       likeButton.setAttribute("aria-pressed", String(p.likedByMe));
       likeButton.setAttribute("aria-label", `${p.likedByMe ? "Unlike" : "Like"} media`);
       layer.querySelector(".lightbox-like-count").textContent = String(p.likeCount);
@@ -579,7 +739,7 @@ function renderLightbox() {
       renderLightbox();
     }
   };
-  layer.querySelector("#close-lightbox").addEventListener("click", close);
+  layer.querySelector("#mobile-close-lightbox").addEventListener("click", close);
   layer.querySelector("#prev").addEventListener("click", () => {
     close();
     currentIndex = (currentIndex - 1 + visiblePhotos.length) % visiblePhotos.length;
@@ -590,7 +750,14 @@ function renderLightbox() {
     currentIndex = (currentIndex + 1) % visiblePhotos.length;
     renderLightbox();
   });
-  layer.addEventListener("click", event => { if (event.target === layer) close(); });
+  layer.addEventListener("click", event => {
+    if (event.target !== layer) {
+      if (event.target !== mediaElement || !mediaElement.matches("video")) return;
+      const bounds = mediaElement.getBoundingClientRect();
+      if (event.clientY >= bounds.bottom - 56) return;
+    }
+    close();
+  });
   document.addEventListener("keydown", onKey);
 }
 (async function init() {
