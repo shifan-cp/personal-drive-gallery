@@ -9,17 +9,15 @@ A private photo and video gallery that streams media from Google Drive. Access i
 - Filters media with All, Photos, or Video controls.
 - Filters media by month or year.
 - Shows file size and date details.
-- Supports likes for each approved viewer.
 - Opens photos and videos in a full-screen viewer.
 - Opens videos in a centered, aspect-aware hover preview with native playback controls.
 - Provides a preview button at the bottom-left of video thumbnails.
 - Supports playback, seeking, volume, download, 90-degree rotation, and resolution controls.
 - Uses a Close icon on opened media and closes the viewer when tapping outside media controls.
 - Resolves photo EXIF dates, video metadata, WhatsApp filenames, and Drive dates.
-- Stores media metadata and likes in Cloudflare D1.
-- Automatically synchronizes Drive media metadata every 30 minutes.
-- Marks removed Drive files as deleted while retaining identity and like data.
-- Preserves likes when a file is re-uploaded with the same stable media properties.
+- Stores media metadata in Cloudflare D1.
+- Automatically synchronizes Drive media metadata every hour.
+- Marks removed Drive files as deleted while retaining media identity.
 - Provides administrator controls for viewer access, Drive refetching, and deleted metadata cleanup.
 
 ## Technology
@@ -94,7 +92,12 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 npm.cmd run dev
 ```
 
-Open the Wrangler URL shown in the terminal.
+Open `http://localhost:8787` or the Wrangler URL shown in the terminal.
+
+Google OAuth redirects should use:
+
+- Local: `http://localhost:8787/auth/callback`
+- Production: `https://YOUR-WORKER-DOMAIN/auth/callback`
 
 ## Tests
 
@@ -131,9 +134,19 @@ npm.cmd run deploy
 
 ## Media synchronization
 
-The Worker synchronizes Drive media into D1 every 30 minutes. The gallery can also refetch media through an administrator action or a refresh request.
+The Worker synchronizes Drive media into D1 every hour. Syncs skip unchanged metadata. Any user can trigger a refresh, and administrators can also refetch Drive media from the Manage Access panel.
 
 Deleted Drive files are marked with `deleted_at`; they are not shown in the gallery. An administrator can purge deleted metadata from the Manage Access panel.
+
+Capture dates follow this priority:
+
+1. Embedded EXIF/metadata dates.
+2. WhatsApp/Telegram `IMG-YYYYMMDD` or `VID-YYYYMMDD` filename dates.
+3. Drive upload and modification dates.
+
+## Observability
+
+The Worker configuration enables persistent invocation logs with full sampling. Traces and issue detection remain disabled.
 
 ## Security
 
@@ -142,5 +155,5 @@ Deleted Drive files are marked with `deleted_at`; they are not shown in the gall
 - Share the folder only with the service account.
 - Use MFA for the Cloudflare and Google Cloud accounts.
 - Sessions use signed, HttpOnly cookies.
-- Media, thumbnail, gallery, and like endpoints require authentication.
+- Media, thumbnail, and gallery endpoints require authentication.
 - Verify OAuth callback domains before deployment.

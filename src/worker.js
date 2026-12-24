@@ -250,6 +250,26 @@ function publicCachedFile(row) {
     durationMillis: row.duration_millis === null ? null : Number(row.duration_millis)
   };
 }
+function nullableNumber(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+export function mediaMetadataNeedsWrite(existing, item, identityKey) {
+  if (!existing || existing.deleted_at !== null) return true;
+  return existing.name !== item.name ||
+    existing.mime_type !== item.mimeType ||
+    nullableNumber(existing.size_bytes) !== nullableNumber(item.sizeBytes) ||
+    nullableNumber(existing.width) !== nullableNumber(item.width) ||
+    nullableNumber(existing.height) !== nullableNumber(item.height) ||
+    nullableNumber(existing.duration_millis) !== nullableNumber(item.durationMillis) ||
+    (existing.captured_at || null) !== (item.capturedAt || null) ||
+    (existing.drive_created_at || null) !== (item.driveCreatedAt || null) ||
+    (existing.modified_time || "") !== (item.modifiedTime || "") ||
+    existing.capture_date_source !== item.captureDateSource ||
+    Number(existing.needs_embedded_date) !== (item.needsEmbeddedDate ? 1 : 0) ||
+    existing.identity_key !== identityKey;
+}
 async function mediaIdentityKey(item) {
   const identity = {
     name: item.name || "",
@@ -269,95 +289,86 @@ async function syncMediaMetadata(env, token) {
   if (!env.DB) throw new Error("D1 binding DB is not configured");
   const files = await listGalleryFiles(env, token);
   const presentIds = new Set(files.map(file => file.id));
-  const deleted = await env.DB.prepare(
-    "SELECT * FROM media_metadata WHERE deleted_at IS NOT NULL"
+  const existingMedia = await env.DB.prepare(
+    `SELECT file_id, name, mime_type, size_bytes, width, height, duration_millis,
+            captured_at, drive_created_at, modified_time, capture_date_source,
+            needs_embedded_date, identity_key, deleted_at
+     FROM media_metadata`
   ).all();
-  const deletedByIdentity = new Map();
-  const deletedKeyUpdates = [];
-  for (const row of deleted.results || []) {
-    const item = publicCachedFile(row);
-    let key = row.identity_key;
-    if (!key) key = await mediaIdentityKey(item);
-    deletedByIdentity.set(key, row.file_id);
-    if (!row.identity_key) {
-      deletedKeyUpdates.push(env.DB.prepare(
-        "UPDATE media_metadata SET identity_key = ?2 WHERE file_id = ?1"
-      ).bind(row.file_id, key));
-    }
-  }
-  for (let index = 0; index < deletedKeyUpdates.length; index += 100) {
-    await env.DB.batch(deletedKeyUpdates.slice(index, index + 100));
-  }
+  const existingById = new Map(
+    (existingMedia.results || []).map(row => [row.file_id, row])
+  );
 
   const writeStatements = [];
-  const likeMigrationStatements = [];
+  const staleStatements = [];
+  for (const row of existingMedia.results || []) {
+    if (row.deleted_at === null && !presentIds.has(row.file_id)) {
+      staleStatements.push(env.DB.prepare(
+        "UPDATE media_metadata SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE file_id = ?1"
+      ).bind(row.file_id));
+    }
+  }
   for (const file of files) {
     const item = publicFile(file);
-    const identityKey = await mediaIdentityKey(item);
-    const oldFileId = deletedByIdentity.get(identityKey);
-    if (oldFileId && oldFileId !== item.id) {
-      likeMigrationStatements.push(env.DB.prepare(`
-        INSERT INTO media_likes (file_id, user_id, is_admin, created_at)
-        SELECT ?2, user_id, is_admin, created_at
-        FROM media_likes
-        WHERE file_id = ?1
-        ON CONFLICT(file_id, user_id) DO NOTHING
-      `).bind(oldFileId, item.id));
-      likeMigrationStatements.push(env.DB.prepare(
-        "DELETE FROM media_likes WHERE file_id = ?1"
-      ).bind(oldFileId));
+    const existing = existingById.get(item.id);
+    if (
+      existing?.capture_date_source === "embedded" &&
+      existing.captured_at &&
+      existing.modified_time === item.modifiedTime &&
+      existing.needs_embedded_date === 0
+    ) {
+      item.capturedAt = existing.captured_at;
+      item.captureDateSource = "embedded";
+      item.needsEmbeddedDate = false;
     }
-    writeStatements.push(env.DB.prepare(`
-      INSERT INTO media_metadata (
-        file_id, name, mime_type, size_bytes, width, height, duration_millis,
-        captured_at, drive_created_at, modified_time, capture_date_source,
-        needs_embedded_date, identity_key, deleted_at, synced_at
-      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-      ON CONFLICT(file_id) DO UPDATE SET
-        name = excluded.name,
-        mime_type = excluded.mime_type,
-        size_bytes = excluded.size_bytes,
-        width = excluded.width,
-        height = excluded.height,
-        duration_millis = excluded.duration_millis,
-        captured_at = excluded.captured_at,
-        drive_created_at = excluded.drive_created_at,
-        modified_time = excluded.modified_time,
-        capture_date_source = excluded.capture_date_source,
-        needs_embedded_date = excluded.needs_embedded_date,
-        identity_key = excluded.identity_key,
-        deleted_at = NULL,
-        synced_at = excluded.synced_at
-    `).bind(
-      item.id, item.name, item.mimeType, item.sizeBytes, item.width, item.height,
-      item.durationMillis, item.capturedAt, item.driveCreatedAt, item.modifiedTime,
-      item.captureDateSource, item.needsEmbeddedDate ? 1 : 0, identityKey
-    ));
+    const identityKey = await mediaIdentityKey(item);
+    const needsWrite = mediaMetadataNeedsWrite(existing, item, identityKey);
+    if (needsWrite) {
+      writeStatements.push(env.DB.prepare(`
+        INSERT INTO media_metadata (
+          file_id, name, mime_type, size_bytes, width, height, duration_millis,
+          captured_at, drive_created_at, modified_time, capture_date_source,
+          needs_embedded_date, identity_key, deleted_at, synced_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        ON CONFLICT(file_id) DO UPDATE SET
+          name = excluded.name,
+          mime_type = excluded.mime_type,
+          size_bytes = excluded.size_bytes,
+          width = excluded.width,
+          height = excluded.height,
+          duration_millis = excluded.duration_millis,
+          captured_at = excluded.captured_at,
+          drive_created_at = excluded.drive_created_at,
+          modified_time = excluded.modified_time,
+          capture_date_source = excluded.capture_date_source,
+          needs_embedded_date = excluded.needs_embedded_date,
+          identity_key = excluded.identity_key,
+          deleted_at = NULL,
+          synced_at = excluded.synced_at
+        WHERE excluded.name IS NOT media_metadata.name
+           OR excluded.mime_type IS NOT media_metadata.mime_type
+           OR excluded.size_bytes IS NOT media_metadata.size_bytes
+           OR excluded.width IS NOT media_metadata.width
+           OR excluded.height IS NOT media_metadata.height
+           OR excluded.duration_millis IS NOT media_metadata.duration_millis
+           OR excluded.captured_at IS NOT media_metadata.captured_at
+           OR excluded.drive_created_at IS NOT media_metadata.drive_created_at
+           OR excluded.modified_time IS NOT media_metadata.modified_time
+           OR excluded.capture_date_source IS NOT media_metadata.capture_date_source
+           OR excluded.needs_embedded_date IS NOT media_metadata.needs_embedded_date
+           OR excluded.identity_key IS NOT media_metadata.identity_key
+      `).bind(
+        item.id, item.name, item.mimeType, item.sizeBytes, item.width, item.height,
+        item.durationMillis, item.capturedAt, item.driveCreatedAt, item.modifiedTime,
+        item.captureDateSource, item.needsEmbeddedDate ? 1 : 0, identityKey
+      ));
+    }
   }
 
-  for (let index = 0; index < likeMigrationStatements.length; index += 100) {
-    await env.DB.batch(likeMigrationStatements.slice(index, index + 100));
-  }
+  if (!writeStatements.length && !staleStatements.length) return files.length;
+
   for (let index = 0; index < writeStatements.length; index += 100) {
     await env.DB.batch(writeStatements.slice(index, index + 100));
-  }
-
-  const staleStatements = [];
-  let staleOffset = 0;
-  while (true) {
-    const stale = await env.DB.prepare(
-      "SELECT file_id FROM media_metadata WHERE deleted_at IS NULL LIMIT 1000 OFFSET ?1"
-    ).bind(staleOffset).all();
-    const rows = stale.results || [];
-    for (const row of rows) {
-      if (!presentIds.has(row.file_id)) {
-        staleStatements.push(env.DB.prepare(
-          "UPDATE media_metadata SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE file_id = ?1"
-        ).bind(row.file_id));
-      }
-    }
-    if (rows.length < 1000) break;
-    staleOffset += rows.length;
   }
   for (let index = 0; index < staleStatements.length; index += 100) {
     await env.DB.batch(staleStatements.slice(index, index + 100));
@@ -496,6 +507,16 @@ function randomUrlToken() {
 async function beginGoogleSignIn(request, env) {
   if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET || !env.SESSION_SECRET) {
     return loginRedirect(request, "auth-not-configured");
+  }
+  const requestUrl = new URL(request.url);
+  if (
+    requestUrl.protocol === "http:" &&
+    requestUrl.hostname === "127.0.0.1" &&
+    requestUrl.port === "8787"
+  ) {
+    const localUrl = new URL(request.url);
+    localUrl.hostname = "localhost";
+    return redirectResponse(localUrl.toString());
   }
   const state = randomUrlToken();
   const nonce = randomUrlToken();
@@ -753,18 +774,6 @@ export default {
           id: file.id,
           capturedAt: await resolveEmbeddedDate(file, driveToken)
         })));
-        if (env.DB) {
-          for (const item of dates) {
-            await env.DB.prepare(`
-              UPDATE media_metadata
-              SET captured_at = ?2,
-                  capture_date_source = CASE WHEN ?2 IS NULL THEN 'drive-created' ELSE 'embedded' END,
-                  needs_embedded_date = 0,
-                  synced_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-              WHERE file_id = ?1
-            `).bind(item.id, item.capturedAt).run();
-          }
-        }
         return json({ dates });
       }
 
@@ -773,32 +782,21 @@ export default {
         if (!env.DB) throw new Error("D1 binding DB is not configured");
 
         let photos = (await readActiveMediaMetadata(env)).map(publicCachedFile);
-        const syncState = await env.DB.prepare(
-          "SELECT MIN(synced_at) AS oldestSyncedAt FROM media_metadata WHERE deleted_at IS NULL"
-        ).first();
-        const oldestSync = syncState?.oldestSyncedAt
-          ? Date.parse(syncState.oldestSyncedAt)
-          : 0;
-        const shouldSync = !photos.length ||
-          !oldestSync ||
-          Date.now() - oldestSync >= 5 * 60 * 1000;
-
         if (url.searchParams.get("refresh") === "1") {
-          const token = await getDriveAccessToken(env);
-          await syncMediaMetadata(env, token);
-          photos = (await readActiveMediaMetadata(env)).map(publicCachedFile);
-        } else if (shouldSync) {
-          ctx?.waitUntil((async () => {
+          try {
             const token = await getDriveAccessToken(env);
             await syncMediaMetadata(env, token);
-          })());
+            photos = (await readActiveMediaMetadata(env)).map(publicCachedFile);
+          } catch (error) {
+            console.warn("Drive refresh used cached media metadata", error);
+          }
         }
 
         photos = photos.sort((a, b) => {
-          const aDate = a.captureDateSource === "drive-capture"
+          const aDate = ["embedded", "filename", "drive-capture"].includes(a.captureDateSource)
             ? a.capturedAt || a.modifiedTime || a.driveCreatedAt
             : a.modifiedTime || a.driveCreatedAt || a.capturedAt;
-          const bDate = b.captureDateSource === "drive-capture"
+          const bDate = ["embedded", "filename", "drive-capture"].includes(b.captureDateSource)
             ? b.capturedAt || b.modifiedTime || b.driveCreatedAt
             : b.modifiedTime || b.driveCreatedAt || b.capturedAt;
           if (!aDate) return bDate ? 1 : a.name.localeCompare(b.name);
@@ -830,75 +828,26 @@ export default {
           let body;
           try { body = await request.json(); } catch { body = {}; }
           if (body.action === "purge-deleted") {
-            await env.DB.prepare(
-              "DELETE FROM media_likes WHERE file_id IN (SELECT file_id FROM media_metadata WHERE deleted_at IS NOT NULL)"
-            ).run();
             await env.DB.prepare("DELETE FROM media_metadata WHERE deleted_at IS NOT NULL").run();
             return json({ ok: true });
           }
           if (body.action === "refetch" || !body.action) {
-            const token = await getDriveAccessToken(env);
-            const count = await syncMediaMetadata(env, token);
-            return json({ ok: true, activeCount: count });
+            try {
+              const token = await getDriveAccessToken(env);
+              const count = await syncMediaMetadata(env, token);
+              return json({ ok: true, activeCount: count });
+            } catch (error) {
+              console.warn("Admin Drive refetch used cached media metadata", error);
+              return json({
+                ok: false,
+                cached: true,
+                error: "Drive refresh is temporarily unavailable; cached media is still shown."
+              }, 503);
+            }
           }
           return json({ error: "Unknown media database action" }, 400);
         }
         return json({ error: "Method not allowed" }, 405);
-      }
-
-      if (url.pathname === "/api/likes" && request.method === "GET") {
-        const user = await getAuthenticatedUser(request, env);
-        if (!user) return json({ error: "Unauthorized" }, 401);
-        if (!env.DB) throw new Error("D1 binding DB is not configured");
-        const result = await env.DB.prepare(`
-          SELECT
-            file_id AS fileId,
-            COUNT(*) AS likeCount,
-            MAX(CASE WHEN user_id = ?1 THEN 1 ELSE 0 END) AS likedByMe
-          FROM media_likes
-          GROUP BY file_id
-        `).bind(user.userId).all();
-        return json({
-          likes: (result.results || []).map(like => ({
-            fileId: like.fileId,
-            likeCount: Number(like.likeCount),
-            likedByMe: Boolean(like.likedByMe)
-          }))
-        });
-      }
-
-      const likeMatch = url.pathname.match(/^\/api\/likes\/([a-zA-Z0-9_-]{1,256})$/);
-      if (likeMatch) {
-        const user = await getAuthenticatedUser(request, env);
-        if (!user) return json({ error: "Unauthorized" }, 401);
-        if (!env.DB) throw new Error("D1 binding DB is not configured");
-        const fileId = likeMatch[1];
-        if (request.method === "PUT") {
-          await env.DB.prepare(`
-            INSERT INTO media_likes (file_id, user_id, is_admin)
-            VALUES (?1, ?2, ?3)
-            ON CONFLICT (file_id, user_id) DO UPDATE SET is_admin = excluded.is_admin
-          `).bind(fileId, user.userId, 0).run();
-        } else if (request.method === "DELETE") {
-          await env.DB.prepare(
-            "DELETE FROM media_likes WHERE file_id = ?1 AND user_id = ?2"
-          ).bind(fileId, user.userId).run();
-        } else {
-          return json({ error: "Method not allowed" }, 405);
-        }
-
-        const like = await env.DB.prepare(`
-          SELECT
-            COUNT(*) AS likeCount,
-            MAX(CASE WHEN user_id = ?2 THEN 1 ELSE 0 END) AS likedByMe
-          FROM media_likes
-          WHERE file_id = ?1
-        `).bind(fileId, user.userId).first();
-        return json({
-          fileId,
-          likeCount: Number(like?.likeCount || 0),
-          likedByMe: Boolean(like?.likedByMe)
-        });
       }
 
       const mediaMatch = url.pathname.match(/^\/api\/(media|thumbnail)\/([a-zA-Z0-9_-]+)$/);
@@ -921,8 +870,12 @@ export default {
   },
   async scheduled(_event, env, ctx) {
     ctx.waitUntil((async () => {
-      const token = await getDriveAccessToken(env);
-      await syncMediaMetadata(env, token);
+      try {
+        const token = await getDriveAccessToken(env);
+        await syncMediaMetadata(env, token);
+      } catch (error) {
+        console.warn("Scheduled Drive sync could not update cached metadata", error);
+      }
     })());
   }
 };

@@ -120,16 +120,15 @@ function dateTimeLabel(value) {
 }
 function photoTimeLabel(photo) {
   const date = mediaTimelineDate(photo);
-  if (!date || (photo.captureDateSource === "filename" && date === photo.capturedAt &&
-    !photo.modifiedTime && !photo.driveCreatedAt)) return "Time unknown";
+  if (!date) return "Date unknown";
+  if (photo.captureDateSource === "filename") return "Date only";
   return formatTimelineDate(date, { hour:"numeric", minute:"2-digit" });
 }
 function photoDateTimeLabel(photo) {
   const date = mediaTimelineDate(photo);
   if (!date) return "Date and time unknown";
-  if (photo.captureDateSource === "filename" && date === photo.capturedAt &&
-    !photo.modifiedTime && !photo.driveCreatedAt) {
-    return `${dateLabel(date)} · time unknown (from filename)`;
+  if (photo.captureDateSource === "filename") {
+    return `${dateLabel(date)} · date only (from filename)`;
   }
   return dateTimeLabel(date);
 }
@@ -213,7 +212,6 @@ function renderTimelineContent() {
               <span class="photo-name">${escapeHtml(p.name)}</span>
               <span class="photo-size">${escapeHtml(formatFileSize(p.sizeBytes))}</span>
               <time class="photo-time"${mediaTimelineDate(p) ? ` datetime="${escapeHtml(mediaTimelineDate(p))}"` : ""}>${escapeHtml(photoTimeLabel(p))}</time>
-              ${p.likeCount > 0 ? `<span class="photo-like-count" aria-label="${p.likeCount} likes"><span aria-hidden="true">♥</span> ${p.likeCount}</span>` : ""}
             </button>
           </div>`;
         }).join("")}</div>
@@ -614,32 +612,14 @@ async function loadGallery(silent = false, refresh = false) {
   galleryLoadInProgress = true;
   if (!silent) app.innerHTML = `<main class="shell"><div class="loading">Loading your private gallery…</div></main>`;
   try {
-    const [data, likesData] = await Promise.all([
-      api(refresh ? `/api/photos?refresh=1&_=${Date.now()}` : `/api/photos?_=${Date.now()}`),
-      api("/api/likes")
-    ]);
+    const data = await api(refresh ? `/api/photos?refresh=1&_=${Date.now()}` : `/api/photos?_=${Date.now()}`);
     const nextPhotos = data.photos || [];
-    const likesByFileId = new Map(likesData.likes.map(like => [like.fileId, like]));
-    photos = sortPhotosByMediaDate(nextPhotos).map(photo => {
-      const like = likesByFileId.get(photo.id);
-      return {
-        ...photo,
-        likeCount: like?.likeCount || 0,
-        likedByMe: Boolean(like?.likedByMe)
-      };
-    });
+    photos = sortPhotosByMediaDate(nextPhotos);
     lastGalleryLoadAt = Date.now();
     galleryRefreshError = "";
     renderTimeline();
     resolveEmbeddedDates(nextPhotos, data.dateBatches || [], false).then(() => {
-      photos = sortPhotosByMediaDate(nextPhotos).map(photo => {
-        const like = likesByFileId.get(photo.id);
-        return {
-          ...photo,
-          likeCount: like?.likeCount || 0,
-          likedByMe: Boolean(like?.likedByMe)
-        };
-      });
+      photos = sortPhotosByMediaDate(nextPhotos);
       renderTimelineContent();
     }).catch(error => console.error("Could not finish capture-date metadata scan", error));
   } catch (error) {
@@ -680,7 +660,7 @@ function renderLightbox() {
   const layer = document.createElement("div");
   layer.className = "lightbox";
   layer.innerHTML = `
-    <div class="lightbox-top"><span>${currentIndex+1} of ${visiblePhotos.length}</span><div class="lightbox-actions"><button class="btn lightbox-like" id="like-media" type="button" aria-label="${p.likedByMe ? "Unlike" : "Like"} media" aria-pressed="${p.likedByMe}"><span class="like-heart" aria-hidden="true">♥</span><span class="lightbox-like-count">${p.likeCount}</span></button><button class="btn" id="rotate-media" type="button">Rotate 90°</button>${video && qualityOptions ? `<label class="video-quality"><span>Resolution</span><select id="video-quality"><option value="source">Highest (${sourceHeight}p)</option>${qualityOptions}</select></label>` : ""}<a class="btn" href="${mediaUrl(p)}?download=1" download="${escapeHtml(p.name)}">Download</a><span class="like-status" id="like-status" aria-live="polite"></span></div></div>
+    <div class="lightbox-top"><span>${currentIndex+1} of ${visiblePhotos.length}</span><div class="lightbox-actions"><button class="btn" id="rotate-media" type="button">Rotate 90°</button>${video && qualityOptions ? `<label class="video-quality"><span>Resolution</span><select id="video-quality"><option value="source">Highest (${sourceHeight}p)</option>${qualityOptions}</select></label>` : ""}<a class="btn" href="${mediaUrl(p)}?download=1" download="${escapeHtml(p.name)}">Download</a></div></div>
     <div class="lightbox-main"><button class="nav-btn" id="prev" aria-label="Previous">‹</button><div class="lightbox-media-frame">${media}<button class="mobile-lightbox-close" id="mobile-close-lightbox" type="button" aria-label="Close media"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg></button></div><button class="nav-btn" id="next" aria-label="Next">›</button></div>
     <div class="lightbox-bottom">${escapeHtml(photoDateTimeLabel(p))} · ${escapeHtml(formatFileSize(p.sizeBytes))}</div>`;
   document.body.appendChild(layer);
@@ -703,29 +683,6 @@ function renderLightbox() {
       const selected = event.target.value;
       mediaElement.style.maxHeight = selected === "source" ? "78vh" : `${selected}px`;
     });
-  const likeButton = layer.querySelector("#like-media");
-  likeButton.addEventListener("click", async () => {
-    if (likeButton.disabled) return;
-    likeButton.disabled = true;
-    const likeStatus = layer.querySelector("#like-status");
-    try {
-      const response = await api(`/api/likes/${encodeURIComponent(p.id)}`, {
-        method: p.likedByMe ? "DELETE" : "PUT"
-      });
-      p.likeCount = response.likeCount;
-      p.likedByMe = response.likedByMe;
-      if (likeStatus) likeStatus.textContent = "";
-      renderTimelineContent();
-      likeButton.setAttribute("aria-pressed", String(p.likedByMe));
-      likeButton.setAttribute("aria-label", `${p.likedByMe ? "Unlike" : "Like"} media`);
-      layer.querySelector(".lightbox-like-count").textContent = String(p.likeCount);
-      likeButton.disabled = false;
-    } catch (error) {
-      console.error("Could not update media like", error);
-      if (likeStatus) likeStatus.textContent = error instanceof Error ? error.message : "Could not update like.";
-      likeButton.disabled = false;
-    }
-  });
   const onKey = event => {
     if (event.key === "Escape") close();
     if (event.key === "ArrowLeft") {

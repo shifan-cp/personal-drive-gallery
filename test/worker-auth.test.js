@@ -86,6 +86,20 @@ test("accepts a service-account JSON string wrapped in single quotes", () => {
   assert.deepEqual(parseServiceAccountJson(json), JSON.parse(json));
 });
 
+test("normalizes the local OAuth start host to localhost", async () => {
+  const env = {
+    ...testEnvironment().env,
+    GOOGLE_CLIENT_ID: "gallery-client",
+    GOOGLE_CLIENT_SECRET: "gallery-secret"
+  };
+  const response = await worker.fetch(
+    new Request("http://127.0.0.1:8787/auth/google"),
+    env
+  );
+  assert.equal(response.status, 302);
+  assert.equal(response.headers.get("location"), "http://localhost:8787/auth/google");
+});
+
 test("disables the old password route and protects gallery and media endpoints", async () => {
   const env = testEnvironment().env;
   assert.equal((await call("/api/login", { method: "POST", body: {} }, env)).status, 404);

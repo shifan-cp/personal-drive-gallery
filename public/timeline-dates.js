@@ -31,10 +31,11 @@ export function whatsappFilenameCaptureDate(name) {
 }
 
 export function mediaTimelineDate(photo) {
-  const captureDateIsReliable = photo.captureDateSource !== "filename" &&
-    photo.captureDateSource !== "drive-created";
-  if (captureDateIsReliable && photo.capturedAt) return photo.capturedAt;
-  return photo.modifiedTime || photo.driveCreatedAt || photo.capturedAt;
+  if (photo.captureDateSource === "filename") return photo.capturedAt || null;
+  if (photo.captureDateSource === "embedded" || photo.captureDateSource === "drive-capture") {
+    return photo.capturedAt || photo.modifiedTime || photo.driveCreatedAt || null;
+  }
+  return photo.modifiedTime || photo.driveCreatedAt || photo.capturedAt || null;
 }
 
 export function filterPhotosByTimelineDate(items, filterType, filterValue) {
@@ -78,8 +79,8 @@ export function sortPhotosByMediaDate(items) {
     const aDay = timelineDayKey(aDate);
     const bDay = timelineDayKey(bDate);
     if (aDay !== bDay) return bDay.localeCompare(aDay);
-    const aTimeKnown = Boolean(a.driveCreatedAt) || a.captureDateSource !== "filename";
-    const bTimeKnown = Boolean(b.driveCreatedAt) || b.captureDateSource !== "filename";
+    const aTimeKnown = a.captureDateSource !== "filename";
+    const bTimeKnown = b.captureDateSource !== "filename";
     if (aTimeKnown !== bTimeKnown) return aTimeKnown ? -1 : 1;
     if (!aTimeKnown) return a.name.localeCompare(b.name);
     return bTime - aTime || a.name.localeCompare(b.name);

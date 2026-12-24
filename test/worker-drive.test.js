@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getMediaFileInGallery } from "../src/worker.js";
+import { getMediaFileInGallery, mediaMetadataNeedsWrite } from "../src/worker.js";
 
 function mockDriveFiles(context, files) {
   const requests = [];
@@ -66,4 +66,43 @@ test("rejects trashed, non-media, and out-of-gallery files", async context => {
   assert.equal(await getMediaFileInGallery("token", "gallery", "trashed"), null);
   assert.equal(await getMediaFileInGallery("token", "gallery", "folder"), null);
   assert.equal(await getMediaFileInGallery("token", "gallery", "outside"), null);
+});
+
+test("does not rewrite unchanged media metadata", () => {
+  const item = {
+    name: "photo.jpg",
+    mimeType: "image/jpeg",
+    sizeBytes: 1024,
+    width: 600,
+    height: 400,
+    durationMillis: null,
+    capturedAt: "2026-08-31T04:30:00.000Z",
+    driveCreatedAt: "2026-08-31T05:30:00.000Z",
+    modifiedTime: "2026-08-31T05:30:00.000Z",
+    captureDateSource: "embedded",
+    needsEmbeddedDate: false
+  };
+  const existing = {
+    deleted_at: null,
+    name: item.name,
+    mime_type: item.mimeType,
+    size_bytes: item.sizeBytes,
+    width: item.width,
+    height: item.height,
+    duration_millis: item.durationMillis,
+    captured_at: item.capturedAt,
+    drive_created_at: item.driveCreatedAt,
+    modified_time: item.modifiedTime,
+    capture_date_source: item.captureDateSource,
+    needs_embedded_date: 0,
+    identity_key: "identity"
+  };
+
+  assert.equal(mediaMetadataNeedsWrite(existing, item, "identity"), false);
+
+  assert.equal(mediaMetadataNeedsWrite(
+    { ...existing, modified_time: "2026-12-24T10:00:00.000Z" },
+    item,
+    "identity"
+  ), true);
 });

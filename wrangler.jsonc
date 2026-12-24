@@ -3,6 +3,19 @@
 	"name": "family-album",
 	"main": "src/worker.js",
 	"compatibility_date": "2026-11-01",
+	"observability": {
+		"logs": {
+			"enabled": true,
+			"head_sampling_rate": 1,
+			"invocation_logs": true,
+			"persist": true
+		},
+		"traces": {
+			"enabled": false,
+			"head_sampling_rate": 1,
+			"persist": true
+		}
+	},
 	"assets": {
 		"directory": "./public",
 		"binding": "ASSETS",
@@ -13,7 +26,7 @@
 		]
 	},
 	"triggers": {
-		"crons": ["*/30 * * * *"]
+		"crons": ["0 * * * *"]
 	},
 	"d1_databases": [
 		{

@@ -59,6 +59,17 @@ test("keeps filename dates after exact capture times on the same day", () => {
   assert.deepEqual(sorted.map(photo => photo.name), ["late.jpg", "early.jpg", "date-only.mp4"]);
 });
 
+test("uses filename capture dates ahead of upload and modification dates", () => {
+  const photo = {
+    name: "IMG-20260831-WA0001.jpg",
+    captureDateSource: "filename",
+    capturedAt: "2026-08-31T06:30:00.000Z",
+    modifiedTime: "2026-12-24T10:00:00.000Z",
+    driveCreatedAt: "2026-12-23T10:00:00.000Z"
+  };
+  assert.equal(mediaTimelineDate(photo), "2026-08-31T06:30:00.000Z");
+});
+
 test("prefers capture time, then modified time, then creation time", () => {
   const photos = [
     {
