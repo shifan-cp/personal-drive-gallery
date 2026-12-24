@@ -16,7 +16,7 @@ A private photo and video gallery that streams media from Google Drive. Access i
 - Uses a Close icon on opened media and closes the viewer when tapping outside media controls.
 - Resolves photo EXIF dates, video metadata, WhatsApp filenames, and Drive dates.
 - Stores media metadata in Cloudflare D1.
-- Automatically synchronizes Drive media metadata every hour.
+- Automatically synchronizes Drive media metadata every 5 hours.
 - Marks removed Drive files as deleted while retaining media identity.
 - Provides administrator controls for viewer access, Drive refetching, and deleted metadata cleanup.
 
@@ -134,7 +134,7 @@ npm.cmd run deploy
 
 ## Media synchronization
 
-The Worker synchronizes Drive media into D1 every hour. Syncs skip unchanged metadata. Any user can trigger a refresh, and administrators can also refetch Drive media from the Manage Access panel.
+The Worker synchronizes Drive media into D1 every 5 hours. Syncs skip unchanged metadata. Any user can trigger a refresh, and administrators can also refetch Drive media from the Manage Access panel.
 
 Deleted Drive files are marked with `deleted_at`; they are not shown in the gallery. An administrator can purge deleted metadata from the Manage Access panel.
 
