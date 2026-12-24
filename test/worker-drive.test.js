@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getMediaFileInGallery, mediaMetadataNeedsWrite } from "../src/worker.js";
+import { getMediaFileInGallery, isSafeMediaMimeType, mediaMetadataNeedsWrite } from "../src/worker.js";
 
 function mockDriveFiles(context, files) {
   const requests = [];
@@ -56,6 +56,11 @@ test("rejects trashed, non-media, and out-of-gallery files", async context => {
       mimeType: "video/mp4",
       parents: ["other"]
     },
+    svg: {
+      id: "svg",
+      mimeType: "image/svg+xml",
+      parents: ["gallery"]
+    },
     other: {
       id: "other",
       mimeType: "application/vnd.google-apps.folder",
@@ -66,6 +71,15 @@ test("rejects trashed, non-media, and out-of-gallery files", async context => {
   assert.equal(await getMediaFileInGallery("token", "gallery", "trashed"), null);
   assert.equal(await getMediaFileInGallery("token", "gallery", "folder"), null);
   assert.equal(await getMediaFileInGallery("token", "gallery", "outside"), null);
+  assert.equal(await getMediaFileInGallery("token", "gallery", "svg"), null);
+});
+
+test("rejects SVG media and accepts normal image and video MIME types", () => {
+  assert.equal(isSafeMediaMimeType("image/svg+xml"), false);
+  assert.equal(isSafeMediaMimeType("image/svg+xml; charset=utf-8"), false);
+  assert.equal(isSafeMediaMimeType("image/jpeg"), true);
+  assert.equal(isSafeMediaMimeType("video/mp4"), true);
+  assert.equal(isSafeMediaMimeType("application/pdf"), false);
 });
 
 test("does not rewrite unchanged media metadata", () => {

@@ -166,13 +166,19 @@ async function driveFileMetadata(token, fileId) {
   if (!response.ok) throw new Error(`Drive metadata lookup failed (${response.status})`);
   return response.json();
 }
+export function isSafeMediaMimeType(mimeType) {
+  if (typeof mimeType !== "string") return false;
+  const normalized = mimeType.toLowerCase().split(";")[0].trim();
+  if (normalized === "image/svg+xml" || normalized === "image/svg") return false;
+  return normalized.startsWith("image/") || normalized.startsWith("video/");
+}
 export async function getMediaFileInGallery(token, folderId, fileId) {
   if (!folderId) throw new Error("DRIVE_FOLDER_ID is not configured");
   const file = await driveFileMetadata(token, fileId);
   if (
     !file ||
     file.trashed ||
-    !(file.mimeType?.startsWith("image/") || file.mimeType?.startsWith("video/"))
+    !isSafeMediaMimeType(file.mimeType)
   ) return null;
 
   const folders = [...(file.parents || [])];
@@ -204,7 +210,7 @@ async function listGalleryFiles(env, token) {
       const data = await driveListPage(token, `'${folder.replaceAll("'", "\\'")}' in parents and trashed = false`, pageToken);
       for (const file of (data.files || [])) {
         if (file.mimeType === "application/vnd.google-apps.folder") queue.push(file.id);
-        else if (file.mimeType?.startsWith("image/") || file.mimeType?.startsWith("video/")) output.push(file);
+        else if (isSafeMediaMimeType(file.mimeType)) output.push(file);
       }
       pageToken = data.nextPageToken;
     } while (pageToken);
@@ -666,6 +672,11 @@ async function serveMedia(request, env, fileId, thumbnail = false, download = fa
     });
   }
   if (!upstream.ok && upstream.status !== 206) return json({ error: "Unable to fetch media" }, 502);
+  const upstreamContentType = upstream.headers.get("content-type");
+  if (!isSafeMediaMimeType(upstreamContentType || file.mimeType)) {
+    await upstream.body?.cancel();
+    return json({ error: "Unsupported media type" }, 415);
+  }
   const headers = new Headers({
     "cache-control": thumbnail ? "private, max-age=3600" : "private, no-store",
     "x-content-type-options": "nosniff",

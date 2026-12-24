@@ -141,7 +141,7 @@ Deleted Drive files are marked with `deleted_at`; they are not shown in the gall
 Capture dates follow this priority:
 
 1. Embedded EXIF/metadata dates.
-2. WhatsApp/Telegram `IMG-YYYYMMDD` or `VID-YYYYMMDD` filename dates.
+2. WhatsApp `IMG-YYYYMMDD-WA` or `VID-YYYYMMDD-WA` filename dates.
 3. Drive upload and modification dates.
 
 ## Observability
@@ -157,3 +157,5 @@ The Worker configuration enables persistent invocation logs with full sampling. 
 - Sessions use signed, HttpOnly cookies.
 - Media, thumbnail, and gallery endpoints require authentication.
 - Verify OAuth callback domains before deployment.
+- Only upload trusted image and video files; SVG media is rejected.
+- The gallery administrator is responsible for Drive file content and folder permissions.
