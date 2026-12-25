@@ -639,7 +639,7 @@ function showAboutGallery() {
       <dt>Private favorites</dt>
       <dd>Choose <strong>Favorite</strong> to save an item to your private <strong>Favorites</strong> list. Choose <strong>Favorited</strong> to remove it. Favorites are account-specific.</dd>
       <dt>Upload in original quality</dt>
-      <dd>Choose <strong>Upload</strong> to add photos or videos directly to the configured Drive folder. Photos may be up to 10 MB and videos up to 500 MB each. Interrupted uploads can be retried.</dd>
+      <dd>Choose <strong>Upload</strong> to add photos or videos directly to the configured Drive folder. Each batch may contain up to 1 GB of media. Interrupted uploads can be retried.</dd>
       <dd>Uploaded files retain embedded metadata, including dates and any location details. Downloaded copies may expose embedded metadata, so remove location data first if that is not desired.</dd>
       <dt>When new items appear</dt>
       <dd>The gallery checks for media updates every two hours. Choose <strong>Refresh</strong> to check sooner.</dd>

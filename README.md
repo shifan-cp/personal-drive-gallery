@@ -10,7 +10,7 @@ Little Moments is a private photo and video gallery backed by Google Drive. Appr
 | Revisit memories | Use the story-style cards for **On this day**, 1–12 months ago or 1–10 years ago. Matching items can play as an automatic slideshow. |
 | View or save a file | Open a thumbnail to view, rotate or download the item. Use the arrows to move between items. Rotation only affects the viewer. |
 | Save a favorite | Select **Favorite** in the viewer. Choose **Favorites** on the timeline to see your private list. Select **Favorited** to remove an item from that list. |
-| Upload media | Choose **Upload** and select photos or videos. Photos may be up to 10 MB and videos up to 500 MB each. SVG and empty files are rejected. |
+| Upload media | Choose **Upload** and select photos or videos totaling up to **1 GB per batch**. Repeat with additional batches as needed. SVG and empty files are rejected. |
 | Change email settings | Open **Menu** and toggle **Email me about new photos and videos**. Alerts default to on. A saved choice stays in effect across sign-ins. |
 | Check the current account | Open **Menu** to see your email and Google display name when available. Older sessions may require signing in again to show the name. |
 | Find help | Open **Menu → About Little Moments** for a quick guide. |
@@ -44,7 +44,7 @@ Admins see one notice per uploader below the gallery header when the gallery loa
 
 ### Uploads
 
-The website checks the combined size before starting a batch. Files transfer sequentially in 4 MB chunks. If a transfer fails, **Retry** in the same upload window skips completed files and restarts the interrupted file.
+The website checks the combined size before starting a batch. A batch is limited to 1 GB. Files transfer sequentially in 4 MB chunks. If a transfer fails, **Retry** in the same upload window skips completed files and restarts the interrupted file.
 
 The upload folder defaults to the gallery folder. If you configure a separate destination, make sure the gallery scan includes it and the service account can read it. Otherwise, uploads may succeed without appearing in the timeline.
 
@@ -109,6 +109,7 @@ Create `.dev.vars` in the project root. Replace each placeholder locally. Keep c
 | `UPLOAD_REFRESH_TOKEN` | Drive refresh token for the upload owner |
 | `GMAIL_SENDER_EMAIL` | Authorized sending account |
 | `GMAIL_REFRESH_TOKEN` | Gmail refresh token for the sender |
+| `WELCOME_EMAILS_ENABLED` | Set to `true` to send automatic welcome emails after first-time approval |
 
 For Google Workspace deployments configured for domain-wide delegation, the Worker also supports `GMAIL_SERVICE_ACCOUNT_JSON` and `GMAIL_DELEGATED_USER` as an alternative Gmail configuration.
 
