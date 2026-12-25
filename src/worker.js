@@ -812,6 +812,15 @@ async function serveMedia(request, env, fileId, thumbnail = false, download = fa
       headers: { authorization: `Bearer ${token}`, ...headers }
     });
   }
+  if (upstream.status === 416) {
+    const size = Number(file.size);
+    const headers = new Headers({
+      "accept-ranges": "bytes",
+      "cache-control": "private, max-age=3600, stale-while-revalidate=86400, no-transform"
+    });
+    if (Number.isSafeInteger(size) && size >= 0) headers.set("content-range", `bytes */${size}`);
+    return new Response(null, { status: 416, headers });
+  }
   if (!upstream.ok && upstream.status !== 206) return json({ error: "Unable to fetch media" }, 502);
   const upstreamContentType = upstream.headers.get("content-type");
   const normalizedUpstreamType = String(upstreamContentType || "").toLowerCase().split(";")[0].trim();
@@ -823,11 +832,15 @@ async function serveMedia(request, env, fileId, thumbnail = false, download = fa
     return json({ error: "Unsupported media type" }, 415);
   }
   const headers = new Headers({
-    "cache-control": thumbnail ? "private, max-age=604800, stale-while-revalidate=2592000" : "private, max-age=3600, stale-while-revalidate=86400",
+    "cache-control": thumbnail ? "private, max-age=604800, stale-while-revalidate=2592000" : "private, max-age=3600, stale-while-revalidate=86400, no-transform",
     "x-content-type-options": "nosniff",
     "content-type": responseContentType
   });
-  for (const name of ["content-length", "content-range", "accept-ranges"]) {
+  if (!thumbnail) {
+    headers.set("accept-ranges", "bytes");
+    headers.set("vary", "Range, Cookie");
+  }
+  for (const name of ["content-length", "content-range", "accept-ranges", "etag", "last-modified"]) {
     const value = upstream.headers.get(name);
     if (value) headers.set(name, value);
   }

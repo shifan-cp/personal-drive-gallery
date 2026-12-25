@@ -324,7 +324,7 @@ function renderTimelineContent() {
                 </span>
               </button>
               <button class="hover-preview-button" type="button" aria-label="Preview ${escapeHtml(p.name)}">▶ Preview</button>
-              ${isVideo ? `<span class="hover-player-popup"><button class="hover-player-close" type="button" aria-label="Close preview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg></button><video class="hover-video-preview" data-src="${mediaUrl(p)}" playsinline preload="none" data-width="${p.width || 0}" data-height="${p.height || 0}"></video><a class="hover-player-download" href="${mediaUrl(p)}?download=1" download="${escapeHtml(p.name)}" aria-label="Download ${escapeHtml(p.name)}">Download</a></span>` : ""}
+              ${isVideo ? `<span class="hover-player-popup"><button class="hover-player-close" type="button" aria-label="Close preview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg></button><video class="hover-video-preview" data-src="${mediaUrl(p)}" playsinline preload="auto" data-width="${p.width || 0}" data-height="${p.height || 0}"></video><a class="hover-player-download" href="${mediaUrl(p)}?download=1" download="${escapeHtml(p.name)}" aria-label="Download ${escapeHtml(p.name)}">Download</a></span>` : ""}
               <a class="card-download" href="${mediaUrl(p)}?download=1" download="${escapeHtml(p.name)}" aria-label="Download ${escapeHtml(p.name)}" title="Download"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11m0 0 4-4m-4 4-4-4M5 17v3h14v-3" /></svg></a>
             </div>
             <button class="photo-details" data-index="${index}" aria-label="Open ${escapeHtml(p.name)}">
@@ -366,11 +366,15 @@ function renderTimelineContent() {
       closeActivePreview = closePreview;
       const thumbnail = card.querySelector(".photo-thumbnail");
       if (thumbnail) preview.poster = thumbnail.src;
+      preview.preload = "auto";
       preview.src = preview.dataset.src;
       card.classList.add("hover-player-active");
       if (previewButton) previewButton.style.display = "none";
       sizeHoverPlayer();
       preview.controls = true;
+      preview.onwaiting = () => card.classList.add("video-buffering");
+      preview.onplaying = () => card.classList.remove("video-buffering");
+      preview.oncanplay = () => card.classList.remove("video-buffering");
       preview.play().catch(error => {
         if (error.name !== "AbortError" && error.name !== "NotAllowedError") {
           console.warn("Could not play the thumbnail preview", error);
@@ -667,7 +671,7 @@ function viewerMedia(item, slideshow) {
   const original = mediaUrl(item);
   const thumb = mediaUrl(item, true);
   if (item.mimeType.startsWith("video/")) {
-    return `<video src="${original}" poster="${thumb}" autoplay playsinline ${slideshow ? "muted loop" : "controls"}></video>`;
+    return `<video src="${original}" poster="${thumb}" autoplay playsinline preload="auto" ${slideshow ? "muted loop" : "controls"}></video>`;
   }
   if (/^image\/(?:heic|heif)$/i.test(item.mimeType)) {
     return `<img src="${thumb}" fetchpriority="high" loading="eager" decoding="async" alt="${escapeHtml(item.name)}" />`;
@@ -693,6 +697,11 @@ function watchViewerMedia(container, onReady) {
     finish();
   }, options);
   media.addEventListener(video ? "playing" : "load", finish, options);
+  if (video) {
+    media.addEventListener("waiting", () => container.classList.add("video-buffering"), { signal: events.signal });
+    media.addEventListener("playing", () => container.classList.remove("video-buffering"), { signal: events.signal });
+    media.addEventListener("canplay", () => container.classList.remove("video-buffering"), { signal: events.signal });
+  }
   if (video ? !media.paused && media.readyState >= 3 : media.complete && media.naturalWidth) finish();
   return () => {
     events.abort();
@@ -1053,6 +1062,7 @@ function openLightbox(index, items = photos) {
     const preload = adjacent.mimeType.startsWith("video/")
       ? document.createElement("video")
       : document.createElement("img");
+    if (preload.tagName === "VIDEO") preload.preload = "auto";
     preload.src = mediaUrl(adjacent);
   }
   renderLightbox();

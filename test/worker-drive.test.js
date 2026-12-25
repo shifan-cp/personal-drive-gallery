@@ -143,8 +143,11 @@ test("media playback uses original sources without a quality selector", () => {
   const workerSource = readFileSync(new URL("../src/worker.js", import.meta.url), "utf8");
   assert.doesNotMatch(appSource, /video-quality|qualityOptions|#video-quality|1080px|1080p/);
   assert.match(appSource, /<video src="\$\{original\}"/);
+  assert.match(appSource, /preload="auto"/);
+  assert.match(appSource, /preload = "auto"/);
   assert.match(workerSource, /responseContentType = isSafeMediaMimeType\(normalizedUpstreamType\)/);
   assert.match(workerSource, /"content-type": responseContentType/);
+  assert.match(workerSource, /headers\.set\("accept-ranges", "bytes"\)/);
 });
 
 test("moments and non-authorization emails are removed", () => {

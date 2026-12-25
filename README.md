@@ -118,7 +118,7 @@ Never commit `.dev.vars`, OAuth credentials, service-account keys or refresh tok
 
 ## Media behavior
 
-Media metadata uses embedded photo/video dates where available, supported WhatsApp filename dates and Drive timestamps as fallbacks. Original media is streamed through the Worker. Range requests are supported for video playback. Upload batches are limited to 1 GB and 4 MB chunk transfers.
+Media metadata uses embedded photo/video dates where available, supported WhatsApp filename dates and Drive timestamps as fallbacks. Original media is streamed through the Worker with byte-range support for smooth seeking and browser video buffering. Video previews and nearby lightbox media are preloaded for smoother playback. Upload batches are limited to 1 GB and 4 MB chunk transfers.
 
 ## Operations
 

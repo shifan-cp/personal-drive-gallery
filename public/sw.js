@@ -1,4 +1,4 @@
-const CACHE_NAME = "little-moments-v4";
+const CACHE_NAME = "little-moments-v5";
 const SHELL_URLS = ["/", "/styles.css", "/app.js", "/timeline-dates.js", "/manifest.webmanifest"];
 
 self.addEventListener("install", event => {

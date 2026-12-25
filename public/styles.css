@@ -106,6 +106,8 @@ button:focus-visible, input:focus-visible { outline: 3px solid #83a887; outline-
 .hover-player-close { display:none; }
 .photo-card.hover-player-active .hover-player-close { display:grid; position:absolute; top:12px; left:12px; z-index:3; width:36px; height:36px; place-items:center; padding:0; border:1px solid #ffffff55; border-radius:50%; background:#312d29dc; color:#fff; }
 .hover-player-close svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-linecap:round; stroke-width:2; }
+.video-buffering .hover-video-preview,
+.lightbox-media-frame.video-buffering video { cursor:progress; }
 .photo-card.hover-player-active .hover-player-download { display:inline-flex; position:absolute; top:12px; right:12px; z-index:2; align-items:center; min-height:36px; padding:8px 12px; border:1px solid #ffffff55; border-radius:999px; background:#312d29dc; color:#fff; font-size:.78rem; font-weight:700; text-decoration:none; }
 .photo-name { display:block; overflow:hidden; color:#405444; font-size:.79rem; text-overflow:ellipsis; white-space:nowrap; }
 .photo-size { display:inline-block; margin-top:5px; color:#7e806f; font-size:.72rem; }
