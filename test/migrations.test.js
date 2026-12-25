@@ -42,6 +42,22 @@ test("the baseline preserves schema and records after all twelve historical migr
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
 });
 
+test("visit analytics migration creates visit totals and sessions", t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(baseline);
+  db.exec(readFileSync(new URL("../migrations/0017_visit_analytics.sql", import.meta.url), "utf8"));
+  db.exec(`
+    INSERT INTO website_visit_totals(email,visit_count,total_seconds,last_visit_at)
+    VALUES ('viewer@gmail.com',3,3661,'2026-12-25T10:00:00Z');
+    INSERT INTO website_visit_sessions(id,email,start_at,last_pulse_at,duration_seconds)
+    VALUES ('session-1','viewer@gmail.com','2026-12-25T09:59:00Z','2026-12-25T10:00:00Z',3661);
+  `);
+  assert.equal(db.prepare("SELECT visit_count,total_seconds FROM website_visit_totals").get().visit_count, 3);
+  assert.equal(db.prepare("SELECT duration_seconds FROM website_visit_sessions").get().duration_seconds, 3661);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='index' AND name='website_visit_sessions_email_idx'").get().n, 1);
+});
+
 test("historical migration 0014 groups uploads before conversion to website notices", t => {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());

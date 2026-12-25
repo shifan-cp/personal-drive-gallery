@@ -1,4 +1,4 @@
-const CACHE_NAME = "little-moments-v2";
+const CACHE_NAME = "little-moments-v4";
 const SHELL_URLS = ["/", "/styles.css", "/app.js", "/timeline-dates.js", "/manifest.webmanifest"];
 
 self.addEventListener("install", event => {
@@ -16,8 +16,19 @@ self.addEventListener("activate", event => {
 });
 
 self.addEventListener("fetch", event => {
-  if (event.request.method !== "GET" || new URL(event.request.url).pathname.startsWith("/api/")) return;
+  if (event.request.method !== "GET") return;
   const pathname = new URL(event.request.url).pathname;
+  // Media and thumbnails must always pass through the authenticated Worker.
+  // Never cache authorization-sensitive responses in CacheStorage.
+  if (pathname.startsWith("/api/thumbnail/")) {
+    event.respondWith(fetch(event.request));
+    return;
+  }
+  if (pathname.startsWith("/api/media/")) {
+    event.respondWith(fetch(event.request));
+    return;
+  }
+  if (pathname.startsWith("/api/")) return;
   if (["/app.js", "/styles.css", "/timeline-dates.js", "/index.html", "/manifest.webmanifest"].includes(pathname) || pathname === "/") {
     event.respondWith(
       fetch(event.request).then(response => {

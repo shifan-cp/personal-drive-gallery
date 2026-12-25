@@ -1,159 +1,134 @@
 # Little Moments
 
-Little Moments is a private photo and video gallery backed by Google Drive. Approved viewers sign in with Google and browse a shared timeline. Each account has its own favorites and email preferences.
+Little Moments is a private family photo and video gallery backed by Google Drive. Approved Gmail accounts can browse, favorite, rotate and download media. Authorization requests are emailed to configured administrators.
 
-## Using the gallery
+## Features
 
-| To do this | How |
-| --- | --- |
-| Find a photo or video | In **Memory lane**, filter by media type, month or year. The timeline groups items by month and day in India Standard Time. |
-| Revisit memories | Use the story-style cards for **On this day**, 1–12 months ago or 1–10 years ago. Matching items can play as an automatic slideshow. |
-| View or save a file | Open a thumbnail to view, rotate or download the item. Use the arrows to move between items. Rotation only affects the viewer. |
-| Save a favorite | Select **Favorite** in the viewer. Choose **Favorites** on the timeline to see your private list. Select **Favorited** to remove an item from that list. |
-| Upload media | Choose **Upload** and select photos or videos totaling up to **1 GB per batch**. Repeat with additional batches as needed. SVG and empty files are rejected. |
-| Change email settings | Open **Menu** and toggle **Email me about new photos and videos**. Alerts default to on. A saved choice stays in effect across sign-ins. |
-| Check the current account | Open **Menu** to see your email and Google display name when available. Older sessions may require signing in again to show the name. |
-| Find help | Open **Menu → About Little Moments** for a quick guide. |
+- Google OAuth sign-in with administrator and viewer allowlists
+- Media timeline filtered by photos, videos, favorites, month or year
+- Native video and image playback; previews are unavailable on touch devices
+- Per-account favorites
+- Google Drive uploads in sequential 4 MB chunks, with batch retry support
+- Administrator review and approval of access requests
+- Upload notices for administrators
+- Security-reviewed media proxying and service-worker behavior
 
-The same controls appear on phones, laptops and TVs. Grid columns, spacing and text size adapt to the available screen width. Keyboard users can press Escape to close the menu or viewer.
+## Architecture
 
-### Access and administration
+- **Cloudflare Worker:** Authentication, authorization, media proxy, uploads and D1 access
+- **Cloudflare D1:** Approved accounts, access requests, favorites, media metadata and upload sessions
+- **Google Drive:** Original media storage
+- **Gmail API:** Authorization-request email delivery only
 
-Sign-in requires a verified Gmail account that is either listed as an administrator or approved as a viewer. A person without access can request approval. An approved viewer can also request access for someone else.
+## Security model
 
-Administrators use **Menu → Manage access** to review requests, add or revoke viewers, refetch Drive metadata and purge metadata for deleted items. Purging metadata does not delete files from Drive.
+- Google ID tokens are verified for audience and Gmail identity.
+- Sessions use signed, HttpOnly cookies.
+- Gallery and media routes recheck the current administrator and viewer lists.
+- Media endpoints enforce range handling and validate media MIME types.
+- Service-worker caches only static application assets. Media and thumbnail responses always pass through the authenticated Worker and are never cached by CacheStorage.
+- Upload paths validate media types, destination folders and resumable upload state.
+- Download filenames use encoded `Content-Disposition` values.
+- Database queries use parameterized D1 statements.
+- Secrets are read from Worker environment bindings and must not be committed.
 
-## How it works
+Review logs and database exports as sensitive because they may contain account identifiers, filenames and activity data.
 
-- **Cloudflare Workers** serves the website and handles Google sign-in, access checks, streaming, uploads and scheduled synchronization.
-- **Google Drive** stores the original media. A service account reads the gallery folder. A separate owner-authorized OAuth token allows uploads.
-- **Cloudflare D1** stores access records, media metadata, favorites, preferences, pending alerts, upload sessions and administrator upload notices. Media files are streamed through the Worker.
-- **Gmail** sends access requests to administrators and new-media alerts to eligible accounts.
+## Development
 
-### Sync and notifications
+Requirements:
 
-The Worker checks Drive and processes email alerts at every even hour in India Standard Time (00:00, 02:00, 04:00 through 22:00). The UTC cron expression is `30 */2 * * *`. Open tabs refresh the cached gallery one minute after each scheduled start. **Refresh** requests an immediate sync without shifting the schedule. Unchanged metadata is skipped. Removed files are marked as deleted and hidden from the timeline.
+- Node.js LTS
+- npm
+- Cloudflare Wrangler
+- Google Cloud OAuth client
+- Google Drive service account
+- Gmail sender credentials for authorization-request emails
+- Cloudflare D1 database
 
-Capture dates use embedded photo or video metadata when available, then supported WhatsApp filename dates, then Drive timestamps.
-
-Newly discovered files queue one pending email per eligible account. Multiple files can be grouped into a single message. Scheduled runs process up to 20 recipients at a time, so delivery can take more than one cycle. Turning alerts off cancels pending new-media email for that account. Access-request emails are handled separately.
-
-Newly approved accounts receive an automatic welcome email with sign-in and feature guidance. The sender and recipient identities remain private configuration values. Welcome email delivery only occurs when the account is granted new access.
-
-Admins see one notice per uploader below the gallery header when the gallery loads or refreshes. Successful uploads accumulate across batches until each admin selects **Dismiss**. A later upload starts a new count. Admin upload summaries are no longer emailed. Personal new-media alerts are independent.
-
-### Uploads
-
-The website checks the combined size before starting a batch. A batch is limited to 1 GB. Files transfer sequentially in 4 MB chunks. If a transfer fails, **Retry** in the same upload window skips completed files and restarts the interrupted file.
-
-The upload folder defaults to the gallery folder. If you configure a separate destination, make sure the gallery scan includes it and the service account can read it. Otherwise, uploads may succeed without appearing in the timeline.
-
-## Set up a development environment
-
-Use a current Node.js LTS release with built-in SQLite support, npm, a Cloudflare account with Workers and D1, and a Google Cloud project. The examples use PowerShell. All configuration values below are placeholders.
-
-### 1. Install dependencies
+Install dependencies:
 
 ```powershell
 npm.cmd ci
 ```
 
-### 2. Configure Google services
+Create `.dev.vars` from private values:
 
-1. Enable the Google Drive API and Gmail API.
-2. Create a service account. Give it Viewer access to the private gallery folder.
-3. Create a web OAuth client. Register the exact callback URLs for the environments you use, such as `http://localhost:8787/auth/callback` and `https://gallery.example.com/auth/callback`.
-4. The sign-in flow requests `openid email profile`. The display name is optional. Access checks use the verified email.
-5. Obtain an owner-authorized refresh token with permission to create files in the destination folder. Use the narrowest Drive scope that supports your folder setup.
-6. Obtain a refresh token for the sending account with the `https://www.googleapis.com/auth/gmail.send` scope. Use the same OAuth client configured for the Worker.
-
-If using Google OAuth Playground to obtain tokens, configure it with your own OAuth client and register its redirect URI for that setup.
-
-### 3. Configure D1
-
-```powershell
-npx.cmd wrangler login
-npx.cmd wrangler d1 create YOUR_DATABASE_NAME
+```text
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+ADMIN_EMAILS=
+SESSION_SECRET=
+SERVICE_ACCOUNT_JSON=
+DRIVE_FOLDER_ID=
+UPLOAD_FOLDER_ID=
+UPLOAD_REFRESH_TOKEN=
+GMAIL_SENDER_EMAIL=
+GMAIL_REFRESH_TOKEN=
 ```
 
-In `wrangler.jsonc`, set your Worker name, database name and returned database ID. Keep the D1 binding named `DB`. The active migration directory is `migrations/`.
-
-For a fresh installation, apply the migrations in filename order:
-
-```powershell
-npx.cmd wrangler d1 migrations apply YOUR_DATABASE_NAME --local
-npx.cmd wrangler d1 migrations apply YOUR_DATABASE_NAME --remote
-```
-
-The first active migration creates the complete current baseline. Later migrations add or update behavior. The migration names use the project’s maintained numbering, so existing deployments should not renumber or recreate applied migrations.
-
-For an existing deployment, apply only outstanding migrations. Back up the database before changing schema:
-
-```powershell
-npx.cmd wrangler d1 migrations list YOUR_DATABASE_NAME --remote
-npx.cmd wrangler d1 migrations apply YOUR_DATABASE_NAME --remote
-```
-
-### 4. Add local settings
-
-Create `.dev.vars` in the project root. Replace each placeholder locally. Keep credentials out of documentation, screenshots and version control.
-
-| Setting | Value |
-| --- | --- |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Web OAuth client credentials |
-| `ADMIN_EMAILS` | Comma-separated administrator Gmail addresses |
-| `SESSION_SECRET` | A long, randomly generated signing secret |
-| `SERVICE_ACCOUNT_JSON` | Complete service-account JSON on one line, enclosed in single quotes |
-| `DRIVE_FOLDER_ID` | Gallery root folder ID |
-| `UPLOAD_FOLDER_ID` | Optional destination folder ID |
-| `UPLOAD_REFRESH_TOKEN` | Drive refresh token for the upload owner |
-| `GMAIL_SENDER_EMAIL` | Authorized sending account |
-| `GMAIL_REFRESH_TOKEN` | Gmail refresh token for the sender |
-| `WELCOME_EMAILS_ENABLED` | Set to `true` to send automatic welcome emails after first-time approval |
-
-For Google Workspace deployments configured for domain-wide delegation, the Worker also supports `GMAIL_SERVICE_ACCOUNT_JSON` and `GMAIL_DELEGATED_USER` as an alternative Gmail configuration.
-
-Generate a session secret locally with the following command. Treat the output as a credential.
+Generate a session secret:
 
 ```powershell
 node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 ```
 
-### 5. Run and test
+For a Gmail service-account setup, configure:
+
+```text
+GMAIL_SERVICE_ACCOUNT_JSON=
+GMAIL_DELEGATED_USER=
+```
+
+Run locally:
 
 ```powershell
 npm.cmd run dev
 ```
 
-Open the local URL shown by Wrangler. The host and port must match the registered OAuth callback. Local development can still access real Google services, so use a dedicated test folder and accounts.
-
-Run these checks in a separate terminal.
+Run tests:
 
 ```powershell
 npm.cmd test
 npm.cmd audit
 ```
 
-The suite covers authentication, access controls, favorites privacy, media dates, batch validation and notification preferences. Email tests simulate delivery. Check real sign-in, uploads, email delivery and device layouts separately in a test environment.
-
-## Deploy to Cloudflare
-
-1. Verify the Worker and D1 targets in `wrangler.jsonc`. Check the production callback URL and the gallery link in `deliverMediaAlerts` in `src/worker.js` before deploying under a different domain.
-2. Store each required setting as a Worker secret. Run `npx.cmd wrangler secret put SETTING_NAME` for each setting and enter its value at the prompt. Local `.dev.vars` values are not automatically deployed.
-3. Review pending migrations, apply them to the intended database and deploy.
+Apply D1 migrations:
 
 ```powershell
 npx.cmd wrangler d1 migrations list YOUR_DATABASE_NAME --remote
 npx.cmd wrangler d1 migrations apply YOUR_DATABASE_NAME --remote
+```
+
+## Deployment
+
+Deploy only after reviewing secrets, migrations and tests:
+
+```powershell
 npm.cmd run deploy
 ```
 
-After deployment, verify sign-in, gallery loading and the scheduled sync. Test email preferences with a controlled account before adding viewers.
+Store credentials with:
 
-## Privacy and maintenance
+```powershell
+npx.cmd wrangler secret put SETTING_NAME
+```
 
-- Keep the Drive folder private and limit administrative access. Enable multifactor authentication for infrastructure accounts.
-- Keep OAuth tokens, session secrets, service-account keys and local environment files out of Git. Rotate exposed credentials.
-- Sessions use signed, HttpOnly cookies. Gallery access is checked against the current administrator and viewer lists.
-- Treat database exports and logs as private. They may contain account identifiers, filenames and historical activity records. The Worker configuration enables persistent invocation logs and disables traces.
-- Review dependency advisories and run tests before releasing changes.
+Never commit `.dev.vars`, OAuth credentials, service-account keys or refresh tokens.
+
+## Media behavior
+
+Media metadata uses embedded photo/video dates where available, supported WhatsApp filename dates and Drive timestamps as fallbacks. Original media is streamed through the Worker. Range requests are supported for video playback. Upload batches are limited to 1 GB and 4 MB chunk transfers.
+
+## Operations
+
+- The scheduled Worker synchronizes Drive metadata every two hours.
+- Refresh performs an immediate cached metadata sync.
+- Deleted media is marked deleted and hidden.
+- Access revocation takes effect on the next authenticated request.
+- Signed-out and revoked users must not receive cached media responses.
+- Authorization-request email delivery is separate from normal gallery browsing.
+
+## Security review
+
+The project should be reviewed with `npm audit` and application-level tests before each release. Cache-sensitive media routes must remain uncached. Browser, proxy and edge changes affecting `/api/media/*` or `/api/thumbnail/*` require re-review.

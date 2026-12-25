@@ -37,3 +37,14 @@ BEGIN
     videos = videos + excluded.videos,
     last_at = excluded.last_at;
 END;
+
+-- Restored Drive items are new again for alert purposes, but ordinary metadata
+-- updates must not send duplicate alerts.
+CREATE TRIGGER queue_restored_media_alert
+AFTER UPDATE OF deleted_at ON media_metadata
+WHEN OLD.deleted_at IS NOT NULL AND NEW.deleted_at IS NULL
+BEGIN
+  INSERT INTO pending_media_alerts(email, revision)
+  SELECT email, hex(randomblob(16)) FROM notification_preferences WHERE new_media = 1
+  ON CONFLICT(email) DO UPDATE SET revision = excluded.revision;
+END;

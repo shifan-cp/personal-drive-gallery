@@ -167,54 +167,10 @@ async function getDriveAccessToken(env) {
   return cachedDriveToken;
 }
 
-const welcomeSubject = "Welcome to Little Moments - your access is approved";
-const welcomeText = [
-  "Welcome to Little Moments!",
-  "",
-  "You now have access to our private family album. Open the gallery, choose Continue with Google and sign in with the Gmail account that received this message.",
-  "",
-  "https://gallery.example.com/",
-  "",
-  "A few ways to get started",
-  "",
-  "Browse Memory lane by month or year, or choose On this day for a slideshow. Open a photo or video to view or download it.",
-  "",
-  "Tap Favorite to keep a private list. Only you can see your Favorites.",
-  "",
-  "Choose Upload to add photos and videos in original quality, up to 1 GB per batch. You can upload more batches anytime.",
-  "",
-  "Before you share",
-  "",
-  "Approved members can download originals, including any embedded location details. Remove GPS data before uploading if you want to keep it private. Admins see your account and upload counts.",
-  "",
-  "The gallery checks for new items every two hours. Email alerts are on by default. To turn them off, open Menu and uncheck \"Email me about new photos and videos\".",
-  "",
-  "For a quick guide, open Menu and choose About Little Moments.",
-  "",
-  "Enjoy the memories!",
-  "Little Moments"
-].join("\r\n");
-
-export async function sendWelcomePreviews(env, onSent) {
-  for (const admin of parseAdminEmails(env.ADMIN_EMAILS)) {
-    const sent = await sendGalleryEmail(env, admin, "[Admin preview] " + welcomeSubject,
-      "Preview only. No access has changed. Please review the welcome email below.\r\n\r\n---\r\n\r\n" + welcomeText);
-    if (!sent) throw new Error("Gmail sender is not configured");
-    onSent?.();
-  }
-}
-
 async function grantViewerAccess(env, admin, email, ctx) {
   const result = await env.DB.prepare(
     "INSERT INTO allowed_viewers (email, added_by) VALUES (?1, ?2) ON CONFLICT(email) DO NOTHING"
   ).bind(email, admin.email).run();
-  if (env.WELCOME_EMAILS_ENABLED === "true" && result.meta?.changes === 1) {
-    const delivery = sendGalleryEmail(env, email, welcomeSubject, welcomeText)
-      .then(sent => { if (!sent) console.warn("Welcome email sender unavailable"); })
-      .catch(error => console.warn("Welcome email failed", error));
-    if (ctx?.waitUntil) ctx.waitUntil(delivery);
-    else await delivery;
-  }
   await env.DB.prepare(
     "UPDATE access_requests SET resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE email = ?1"
   ).bind(email).run();
@@ -245,26 +201,6 @@ async function sendAccessRequestEmail(env, requesterEmail, targetEmail = request
   return sendGalleryEmail(env, recipients, subject, text);
 }
 
-export async function deliverMediaAlerts(env) {
-  const { results } = await env.DB.prepare(
-    "SELECT email, revision FROM pending_media_alerts ORDER BY rowid LIMIT 20"
-  ).all();
-  for (const { email, revision } of results) {
-    try {
-      const subscription = await env.DB.prepare(
-        "SELECT EXISTS(SELECT 1 FROM allowed_viewers WHERE email = ?1) AS viewer FROM notification_preferences WHERE email = ?1 AND new_media = 1"
-      ).bind(email).first();
-      if (subscription && (subscription.viewer || isAdminEmail(email, env)) && normalizeGmailAddress(email) === email) {
-        const sent = await sendGalleryEmail(env, email, "New memories in Little Moments",
-          "New photos or videos are waiting in your family album.\r\n\r\nhttps://gallery.example.com/\r\n\r\nTo stop these emails, uncheck the email option in the gallery.");
-        if (!sent) throw new Error("Gmail sender is not configured");
-      }
-      await env.DB.prepare("DELETE FROM pending_media_alerts WHERE email = ?1 AND revision = ?2").bind(email, revision).run();
-    } catch (error) {
-      console.error("Could not deliver media alert", error);
-    }
-  }
-}
 
 async function sendGalleryEmail(env, recipients, subject, text) {
   let accessToken;
@@ -382,7 +318,7 @@ async function driveFileMetadata(token, fileId) {
   const file = await response.json();
   if (file.id === fileId && !file.trashed) {
     if (recentDriveMetadata.size >= 256) recentDriveMetadata.delete(recentDriveMetadata.keys().next().value);
-    recentDriveMetadata.set(fileId, { token, file, until: Date.now() + 10000 });
+    recentDriveMetadata.set(fileId, { token, file, until: Date.now() + 300000 });
   }
   return file;
 }
@@ -511,17 +447,6 @@ async function mediaIdentityKey(item) {
   );
   return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
 }
-export async function initializeMediaAlerts(env) {
-  // The insert trigger queues email only for accounts with an enabled preference.
-  // Never overwrite an explicit choice, even after access is restored.
-  const admins = [...parseAdminEmails(env.ADMIN_EMAILS)];
-  await env.DB.prepare(`
-    INSERT INTO notification_preferences (email, new_media)
-    SELECT email, 1 FROM allowed_viewers
-    UNION SELECT value, 1 FROM json_each(?1) WHERE 1
-    ON CONFLICT(email) DO NOTHING
-  `).bind(JSON.stringify(admins)).run();
-}
 
 async function syncMediaMetadata(env, token) {
   if (!env.DB) throw new Error("D1 binding DB is not configured");
@@ -536,8 +461,10 @@ async function syncMediaMetadata(env, token) {
   const existingById = new Map(
     (existingMedia.results || []).map(row => [row.file_id, row])
   );
-  if (files.some(file => !existingById.has(file.id))) {
-    await initializeMediaAlerts(env);
+  if (files.some(file => {
+    const existing = existingById.get(file.id);
+    return !existing || existing.deleted_at !== null;
+  })) {
   }
 
   const writeStatements = [];
@@ -887,14 +814,18 @@ async function serveMedia(request, env, fileId, thumbnail = false, download = fa
   }
   if (!upstream.ok && upstream.status !== 206) return json({ error: "Unable to fetch media" }, 502);
   const upstreamContentType = upstream.headers.get("content-type");
-  if (!isSafeMediaMimeType(upstreamContentType || file.mimeType)) {
+  const normalizedUpstreamType = String(upstreamContentType || "").toLowerCase().split(";")[0].trim();
+  const responseContentType = isSafeMediaMimeType(normalizedUpstreamType)
+    ? normalizedUpstreamType
+    : String(file.mimeType || "").toLowerCase().split(";")[0].trim();
+  if (!isSafeMediaMimeType(responseContentType)) {
     await upstream.body?.cancel();
     return json({ error: "Unsupported media type" }, 415);
   }
   const headers = new Headers({
-    "cache-control": thumbnail ? "private, max-age=3600" : "private, no-store",
+    "cache-control": thumbnail ? "private, max-age=604800, stale-while-revalidate=2592000" : "private, max-age=3600, stale-while-revalidate=86400",
     "x-content-type-options": "nosniff",
-    "content-type": upstream.headers.get("content-type") || file.mimeType
+    "content-type": responseContentType
   });
   for (const name of ["content-length", "content-range", "accept-ranges"]) {
     const value = upstream.headers.get(name);
@@ -933,6 +864,83 @@ export default {
         });
       }
 
+      if (url.pathname === "/api/analytics/start" && request.method === "POST") {
+        const user = await getAuthenticatedUser(request, env);
+        if (!user) return json({ error: "Unauthorized" }, 401);
+        if (!env.DB) throw new Error("D1 binding DB is not configured");
+        const sessionId = crypto.randomUUID();
+        const now = new Date().toISOString();
+        await env.DB.batch([
+          env.DB.prepare(`
+            INSERT INTO website_visit_totals (email, visit_count, total_seconds, last_visit_at)
+            VALUES (?1, 1, 0, ?2)
+            ON CONFLICT(email) DO UPDATE SET
+              visit_count = website_visit_totals.visit_count + 1,
+              last_visit_at = excluded.last_visit_at
+          `).bind(user.email, now),
+          env.DB.prepare(`
+            INSERT INTO website_visit_sessions
+              (id, email, start_at, last_pulse_at, duration_seconds)
+            VALUES (?1, ?2, ?3, ?3, 0)
+          `).bind(sessionId, user.email, now)
+        ]);
+        return json({ ok: true, sessionId });
+      }
+
+      if (url.pathname === "/api/analytics/pulse" && request.method === "POST") {
+        const user = await getAuthenticatedUser(request, env);
+        if (!user) return json({ error: "Unauthorized" }, 401);
+        if (!env.DB) throw new Error("D1 binding DB is not configured");
+        let body;
+        try { body = await request.json(); }
+        catch { return json({ error: "Invalid analytics session" }, 400); }
+        const sessionId = typeof body?.sessionId === "string" ? body.sessionId : "";
+        const seconds = Number(body?.seconds);
+        if (!sessionId || !Number.isSafeInteger(seconds) || seconds < 1 || seconds > 60) {
+          return json({ error: "Invalid analytics session" }, 400);
+        }
+        const now = new Date().toISOString();
+        const session = await env.DB.prepare(
+          "SELECT email, end_at FROM website_visit_sessions WHERE id = ?1"
+        ).bind(sessionId).first();
+        if (!session || session.email !== user.email || session.end_at) {
+          return json({ error: "Analytics session not found" }, 404);
+        }
+        await env.DB.batch([
+          env.DB.prepare(
+            "UPDATE website_visit_sessions SET duration_seconds = duration_seconds + ?1, last_pulse_at = ?2 WHERE id = ?3"
+          ).bind(seconds, now, sessionId),
+          env.DB.prepare(
+            "UPDATE website_visit_totals SET total_seconds = total_seconds + ?1 WHERE email = ?2"
+          ).bind(seconds, user.email)
+        ]);
+        return json({ ok: true });
+      }
+
+      if (url.pathname === "/api/analytics/end" && request.method === "POST") {
+        const user = await getAuthenticatedUser(request, env);
+        if (!user) return json({ error: "Unauthorized" }, 401);
+        if (!env.DB) throw new Error("D1 binding DB is not configured");
+        let body;
+        try { body = await request.json(); }
+        catch { return json({ error: "Invalid analytics session" }, 400); }
+        const sessionId = typeof body?.sessionId === "string" ? body.sessionId : "";
+        if (!sessionId) return json({ error: "Invalid analytics session" }, 400);
+        const now = new Date().toISOString();
+        const session = await env.DB.prepare(
+          "SELECT email, end_at FROM website_visit_sessions WHERE id = ?1"
+        ).bind(sessionId).first();
+        if (!session || session.email !== user.email) {
+          return json({ error: "Analytics session not found" }, 404);
+        }
+        if (!session.end_at) {
+          await env.DB.prepare(
+            "UPDATE website_visit_sessions SET end_at = ?1 WHERE id = ?2"
+          ).bind(now, sessionId).run();
+        }
+        return json({ ok: true });
+      }
+
       if (url.pathname === "/api/me" && request.method === "GET") {
         const user = await getAuthenticatedUser(request, env);
         return json({
@@ -947,13 +955,9 @@ export default {
         const user = await getAuthenticatedUser(request, env);
         if (!user) return json({ error: "Unauthorized" }, 401);
         if (!env.DB) throw new Error("D1 binding DB is not configured");
-        const [favorites, preferences] = await Promise.all([
-          env.DB.prepare("SELECT file_id FROM favorites WHERE email = ?1").bind(user.email).all(),
-          env.DB.prepare("SELECT new_media FROM notification_preferences WHERE email = ?1").bind(user.email).first()
-        ]);
+        const favorites = await env.DB.prepare("SELECT file_id FROM favorites WHERE email = ?1").bind(user.email).all();
         return json({
-          favorites: favorites.results || [],
-          notificationPreferences: preferences || { new_media: 1 }
+          favorites: favorites.results || []
         });
       }
 
@@ -973,13 +977,6 @@ export default {
           if (existing) await env.DB.prepare("DELETE FROM favorites WHERE email = ?1 AND file_id = ?2").bind(user.email, fileId).run();
           else await env.DB.prepare("INSERT INTO favorites (email, file_id) VALUES (?1, ?2)").bind(user.email, fileId).run();
           return json({ ok: true, favorited: !existing });
-        }
-
-        if (action === "notification-preferences") {
-          await env.DB.prepare(
-            "INSERT INTO notification_preferences (email, new_media) VALUES (?1, ?2) ON CONFLICT(email) DO UPDATE SET new_media = ?2, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
-          ).bind(user.email, body.newMedia === true ? 1 : 0).run();
-          return json({ ok: true });
         }
 
         return json({ error: "Unknown feature action" }, 400);
@@ -1150,6 +1147,11 @@ export default {
             WHERE u.photos > coalesce(d.photos, 0) OR u.videos > coalesce(d.videos, 0)
             ORDER BY u.last_at DESC
           `).bind(admin.email).all();
+          const activity = await env.DB.prepare(`
+            SELECT email, visit_count, total_seconds, last_visit_at
+            FROM website_visit_totals
+            ORDER BY last_visit_at DESC
+          `).all();
           let requests = { results: [] };
           let accessRequestsTableAvailable = true;
           try {
@@ -1163,6 +1165,7 @@ export default {
           return json({
             admins: [...parseAdminEmails(env.ADMIN_EMAILS)],
             viewers: result.results || [],
+            activity: activity.results || [],
             uploadNotices: notices.results || [],
             accessRequests: requests.results || [],
             accessRequestsTableAvailable
@@ -1380,7 +1383,6 @@ export default {
       try {
         const token = await getDriveAccessToken(env);
         await syncMediaMetadata(env, token);
-        await deliverMediaAlerts(env);
       } catch (error) {
         console.warn("Scheduled Drive sync could not update cached metadata", error);
       }

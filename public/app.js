@@ -16,7 +16,6 @@ import {
 
 const app = document.querySelector("#app");
 const DATE_CACHE_KEY = "little-moments.capture-dates.v1";
-const HOVER_VOLUME_KEY = "little-moments.hover-volume.v1";
 const SYNC_PERIOD_MS = 2 * 60 * 60 * 1000;
 const IST_OFFSET_MS = 330 * 60 * 1000;
 const SYNC_GRACE_MS = 60 * 1000;
@@ -35,22 +34,61 @@ let galleryRefreshError = "";
 let galleryUser = null;
 let pendingAccessRequestCount = 0;
 let uploadNotices = [];
-let featureData = { favorites: [], notificationPreferences: {} };
+let featureData = { favorites: [] };
+let analyticsSessionId = null;
+let analyticsHeartbeat = null;
 const mediaRotations = new Map();
-let hoverPreviewVolume = readHoverPreviewVolume();
 
 function escapeHtml(value = "") {
   return String(value).replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
 }
-function readHoverPreviewVolume() {
+
+function formatVisitDuration(totalSeconds) {
+  const seconds = Math.max(0, Number(totalSeconds) || 0);
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const remainingSeconds = seconds % 60;
+  if (hours) return `${hours}h ${minutes}m`;
+  if (minutes) return `${minutes}m ${remainingSeconds}s`;
+  return `${remainingSeconds}s`;
+}
+
+async function pulseWebsiteVisit() {
+  if (!analyticsSessionId || document.visibilityState !== "visible") return;
   try {
-    const saved = localStorage.getItem(HOVER_VOLUME_KEY);
-    if (saved === null) return 0.5;
-    const volume = Number(saved);
-    return Number.isFinite(volume) && volume >= 0 && volume <= 1 ? volume : 0.5;
+    await api("/api/analytics/pulse", {
+      method: "POST",
+      body: JSON.stringify({ sessionId: analyticsSessionId, seconds: 30 })
+    });
   } catch (error) {
-    console.warn("Could not read the hover-preview volume setting", error);
-    return 0.5;
+    console.warn("Could not record website activity", error);
+  }
+}
+
+async function startWebsiteVisit() {
+  try {
+    const result = await api("/api/analytics/start", { method: "POST", body: "{}" });
+    analyticsSessionId = result.sessionId;
+    analyticsHeartbeat = setInterval(pulseWebsiteVisit, 30000);
+  } catch (error) {
+    console.warn("Could not start website activity tracking", error);
+  }
+}
+
+async function endWebsiteVisit() {
+  if (!analyticsSessionId) return;
+  const sessionId = analyticsSessionId;
+  analyticsSessionId = null;
+  if (analyticsHeartbeat) clearInterval(analyticsHeartbeat);
+  analyticsHeartbeat = null;
+  try {
+    await api("/api/analytics/end", {
+      method: "POST",
+      body: JSON.stringify({ sessionId }),
+      keepalive: true
+    });
+  } catch (error) {
+    console.warn("Could not end website activity tracking", error);
   }
 }
 async function api(path, options = {}) {
@@ -73,7 +111,7 @@ async function api(path, options = {}) {
 }
 function renderLogin(message = "", showAccessRequest = false) {
   closeActivePreview?.();
-  featureData = { favorites: [], notificationPreferences: {} };
+  featureData = { favorites: [] };
   const url = new URL(location.href);
   const requestedEmail = url.searchParams.get("email") || "";
   const requestSent = url.searchParams.get("request") === "sent";
@@ -229,7 +267,7 @@ document.addEventListener("keydown", event => {
 });
 document.addEventListener("error", event => {
   const image = event.target;
-  if (!image.matches?.(".photo-thumbnail, .memory-story-ring img")) return;
+  if (!image.matches?.(".photo-thumbnail")) return;
   const placeholder = document.createElement("span");
   placeholder.className = "thumbnail-placeholder";
   placeholder.textContent = image.closest(".has-hover-player") ? "Video" : "View";
@@ -285,7 +323,7 @@ function renderTimelineContent() {
                   <img class="photo-thumbnail" src="${mediaUrl(p, true)}" alt="" loading="lazy" decoding="async" fetchpriority="low" />
                 </span>
               </button>
-              ${isVideo ? `<button class="hover-preview-button" type="button" aria-label="Preview ${escapeHtml(p.name)}">▶ Preview</button>` : ""}
+              <button class="hover-preview-button" type="button" aria-label="Preview ${escapeHtml(p.name)}">▶ Preview</button>
               ${isVideo ? `<span class="hover-player-popup"><button class="hover-player-close" type="button" aria-label="Close preview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg></button><video class="hover-video-preview" data-src="${mediaUrl(p)}" playsinline preload="none" data-width="${p.width || 0}" data-height="${p.height || 0}"></video><a class="hover-player-download" href="${mediaUrl(p)}?download=1" download="${escapeHtml(p.name)}" aria-label="Download ${escapeHtml(p.name)}">Download</a></span>` : ""}
               <a class="card-download" href="${mediaUrl(p)}?download=1" download="${escapeHtml(p.name)}" aria-label="Download ${escapeHtml(p.name)}" title="Download"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11m0 0 4-4m-4 4-4-4M5 17v3h14v-3" /></svg></a>
             </div>
@@ -332,14 +370,9 @@ function renderTimelineContent() {
       card.classList.add("hover-player-active");
       if (previewButton) previewButton.style.display = "none";
       sizeHoverPlayer();
-      preview.volume = hoverPreviewVolume;
-      preview.muted = hoverPreviewVolume === 0;
       preview.controls = true;
       preview.play().catch(error => {
-        if (error.name === "NotAllowedError") {
-          const status = document.querySelector("#preview-audio-status");
-          if (status) status.textContent = "Your browser blocked hover audio. Adjust the volume control, then preview again.";
-        } else if (error.name !== "AbortError") {
+        if (error.name !== "AbortError" && error.name !== "NotAllowedError") {
           console.warn("Could not play the thumbnail preview", error);
         }
       });
@@ -382,11 +415,16 @@ function renderTimelineContent() {
       openLightbox(Number(button.dataset.index), filteredPhotos);
     });
   });
-}
-function memoryStoryImage(photo) {
-  return photo
-    ? `<img src="${mediaUrl(photo, true)}" loading="lazy" decoding="async" alt="" />`
-    : `<span class="memory-story-avatar">Moments</span>`;
+  galleryContent.querySelectorAll(".hover-preview-button").forEach(button => {
+    const card = button.closest(".photo-card");
+    if (!card?.querySelector(".hover-video-preview")) {
+      button.addEventListener("click", event => {
+        event.stopPropagation();
+        closeActivePreview?.();
+        openLightbox(Number(card.querySelector(".photo").dataset.index), filteredPhotos);
+      });
+    }
+  });
 }
 function renderUploadNotices() {
   const list = document.querySelector("#upload-notices");
@@ -446,11 +484,7 @@ function renderTimeline() {
         </section>
         ${galleryUser?.isAdmin ? `<button class="btn" id="manage-access">Manage access${pendingAccessRequestCount ? ` <span class="request-badge">${pendingAccessRequestCount}</span>` : ""}</button>` : ""}
         ${galleryUser?.isAdmin ? "" : `<button class="btn" id="request-viewer">Request access for someone</button>`}
-        ${featureData.notificationPreferences?.new_media == null
-          ? '<span role="status">Email preference unavailable. Refresh to retry.</span>'
-          : `<label class="btn"><input type="checkbox" id="media-alerts" ${Number(featureData.notificationPreferences.new_media) ? "checked" : ""} /> Email me about new photos and videos</label>`}
         <button class="btn" id="refresh"><span aria-hidden="true">↻</span> Refresh</button>
-        <button class="btn" type="button" id="about-gallery" aria-haspopup="dialog">About Little Moments</button>
         <button class="btn btn-quiet" id="logout">Sign out</button>
       </div>
     </header>
@@ -468,42 +502,9 @@ function renderTimeline() {
         <span class="stat-sparkle" aria-hidden="true">✳</span>
       </div>
     </section>
-    <section class="memory-stories" aria-label="Memories">
-      <button class="memory-story" type="button" data-memory="today">
-        <span class="memory-story-ring"><span class="memory-story-avatar">Today</span></span>
-        <span class="memory-story-label">On this day</span>
-      </button>
-      ${Array.from({ length: 12 }, (_, index) => {
-        const months = index + 1;
-        const matches = filterMemoryMatches(months, null);
-        return matches.length ? `
-          <button class="memory-story" type="button" data-memory="month" data-months="${months}">
-            <span class="memory-story-ring">${memoryStoryImage(matches[0])}</span>
-            <span class="memory-story-label">${months} month${months === 1 ? "" : "s"} ago</span>
-          </button>` : "";
-      }).join("")}
-      ${Array.from({ length: 10 }, (_, index) => {
-        const years = index + 1;
-        const matches = filterMemoryMatches(null, years);
-        return matches.length ? `
-          <button class="memory-story" type="button" data-memory="year" data-years="${years}">
-            <span class="memory-story-ring">${memoryStoryImage(matches[0])}</span>
-            <span class="memory-story-label">${years} year${years === 1 ? "" : "s"} ago</span>
-          </button>` : "";
-      }).join("")}
-    </section>
-    <div class="timeline-heading">
-      <div><p class="eyebrow">YOUR FAMILY STORY</p><h2>Memory lane</h2></div>
-    </div>
     <div class="timeline-tools">
       ${mediaFilterMarkup()}
       ${dateFilterMarkup()}
-      <label class="preview-audio-control" for="preview-volume">
-        <span>Preview volume</span>
-        <input id="preview-volume" type="range" min="0" max="100" step="5" value="${Math.round(hoverPreviewVolume * 100)}" />
-        <output id="preview-volume-value">${Math.round(hoverPreviewVolume * 100)}%</output>
-      </label>
-      <span class="preview-audio-status" id="preview-audio-status" role="status" aria-live="polite"></span>
       <p class="subtle" id="moment-count"></p>
     </div>
     <div id="gallery-content"></div>
@@ -557,39 +558,15 @@ function renderTimeline() {
       renderTimelineContent();
     });
   });
-  document.querySelector("#preview-volume").addEventListener("input", event => {
-    hoverPreviewVolume = Number(event.target.value) / 100;
-    document.querySelector("#preview-volume-value").value = `${event.target.value}%`;
-    document.querySelector("#preview-audio-status").textContent = "";
-    try {
-      localStorage.setItem(HOVER_VOLUME_KEY, String(hoverPreviewVolume));
-    } catch (error) {
-      console.warn("Could not save the hover-preview volume setting", error);
-    }
-    document.querySelectorAll(".hover-video-preview").forEach(preview => {
-      preview.volume = hoverPreviewVolume;
-      preview.muted = hoverPreviewVolume === 0;
-    });
-  });
   renderTimelineContent();
   document.querySelector("#refresh").addEventListener("click", () => loadGallery(false, true));
   document.querySelector("#manage-access")?.addEventListener("click", showAdminPanel);
   document.querySelector("#request-viewer")?.addEventListener("click", showViewerRequestPanel);
   document.querySelector("#upload-media")?.addEventListener("click", showUploadPanel);
-  document.querySelector("#about-gallery").addEventListener("click", showAboutGallery);
-  document.querySelector("#media-alerts")?.addEventListener("change", saveMediaAlerts);
-  document.querySelectorAll(".memory-story").forEach(button => button.addEventListener("click", () => {
-    const { months, years } = button.dataset;
-    const matches = filterMemoryMatches(
-      months ? Number(months) : null,
-      years ? Number(years) : null
-    );
-    if (matches.length) startMemorySlideshow(matches);
-    else showGalleryToast("No memories for this period.");
-  }));
   document.querySelector("#logout").addEventListener("click", async () => {
     try { await api("/api/logout", { method:"POST", body:"{}" }); }
     finally {
+      await endWebsiteVisit();
       galleryUser = null;
       renderLogin();
     }
@@ -599,60 +576,6 @@ async function refreshFeatureData() {
   try { featureData = await api("/api/features"); }
   catch (error) { console.error("Could not load gallery features", error); }
 }
-function filterMemoryMatches(monthsAgo, yearsAgo) {
-  const target = new Date();
-  const onThisDay = monthsAgo === null && yearsAgo === null;
-  if (!onThisDay) {
-    target.setDate(1);
-    target.setMonth(target.getMonth() - (monthsAgo ?? yearsAgo * 12));
-  }
-  return photos.filter(photo => {
-    const value = mediaTimelineDate(photo);
-    if (!value) return false;
-    const date = new Date(value);
-    return date.getMonth() === target.getMonth() && (onThisDay
-      ? date.getDate() === target.getDate()
-      : date.getFullYear() === target.getFullYear());
-  });
-}
-function showAboutGallery() {
-  const dialog = document.createElement("dialog");
-  dialog.className = "about-gallery";
-  dialog.setAttribute("aria-labelledby", "about-title");
-  dialog.innerHTML = `
-    <header>
-      <p class="eyebrow">FAMILY ALBUM</p>
-      <form method="dialog"><button class="btn" autofocus>Close</button></form>
-    </header>
-    <h2 id="about-title">About Little Moments</h2>
-    <p>Little Moments is a private family memory gallery. Approved members can browse, download and upload photos and videos.</p>
-    <dl>
-      <dt>Your profile and family access</dt>
-      <dd>Open <strong>Menu</strong> to see the Google account currently signed in. Choose <strong>Refresh profile</strong> to update your display name if needed.</dd>
-      <dd>${galleryUser?.isAdmin
-        ? "Choose <strong>Manage access</strong> to review authorization requests, approve or remove viewers, and manage the media database."
-        : "Choose <strong>Request access for someone</strong>, enter their Gmail address, and wait for an administrator to approve or reject it."}</dd>
-      <dt>Browse and preview</dt>
-      <dd>Use <strong>Memory lane</strong> to browse by media type, month or year. Open an item for a full-size view, rotate control or download.</dd>
-      <dt>Memories and slideshows</dt>
-      <dd>Use the story-style cards to open <strong>On this day</strong>, 1–12 months ago or 1–10 years ago. Matching photos and videos can play as an automatic slideshow.</dd>
-      <dt>Private favorites</dt>
-      <dd>Choose <strong>Favorite</strong> to save an item to your private <strong>Favorites</strong> list. Choose <strong>Favorited</strong> to remove it. Favorites are account-specific.</dd>
-      <dt>Upload in original quality</dt>
-      <dd>Choose <strong>Upload</strong> to add photos or videos directly to the configured Drive folder. Each batch may contain up to 1 GB of media. Interrupted uploads can be retried.</dd>
-      <dd>Uploaded files retain embedded metadata, including dates and any location details. Downloaded copies may expose embedded metadata, so remove location data first if that is not desired.</dd>
-      <dt>When new items appear</dt>
-      <dd>The gallery checks for media updates every two hours. Choose <strong>Refresh</strong> to check sooner.</dd>
-      <dt>Email updates</dt>
-      <dd>New account welcome emails and access-request notifications are sent automatically. New-media alerts are enabled for new accounts and can be changed in <strong>Menu</strong>.</dd>
-      <dt>Upload notices</dt>
-      <dd>Administrators see grouped upload notices for newly added photos and videos. Dismiss a notice after reviewing the upload. Upload notices are separate from personal email alerts.</dd>
-    </dl>`;
-  dialog.addEventListener("close", () => dialog.remove(), { once: true });
-  document.body.appendChild(dialog);
-  dialog.showModal();
-}
-
 function showUploadPanel() {
   const overlay = document.createElement("div");
   overlay.className = "admin-overlay";
@@ -746,7 +669,10 @@ function viewerMedia(item, slideshow) {
   if (item.mimeType.startsWith("video/")) {
     return `<video src="${original}" poster="${thumb}" autoplay playsinline ${slideshow ? "muted loop" : "controls"}></video>`;
   }
-  return `<img src="${original}" fetchpriority="high" decoding="async" alt="${escapeHtml(item.name)}" />
+  if (/^image\/(?:heic|heif)$/i.test(item.mimeType)) {
+    return `<img src="${thumb}" fetchpriority="high" loading="eager" decoding="async" alt="${escapeHtml(item.name)}" />`;
+  }
+  return `<img src="${original}" fetchpriority="high" loading="eager" decoding="async" alt="${escapeHtml(item.name)}" />
     <img class="viewer-placeholder" src="${thumb}" alt="" aria-hidden="true" />`;
 }
 
@@ -775,69 +701,6 @@ function watchViewerMedia(container, onReady) {
   };
 }
 
-function startMemorySlideshow(items) {
-  if (!items.length) return;
-  closeActivePreview?.();
-  let index = 0;
-  const layer = document.createElement("div");
-  layer.className = "memory-slideshow";
-  document.body.appendChild(layer);
-  let timer = null;
-  let release;
-  const renderSlide = () => {
-    clearTimeout(timer);
-    release?.();
-    const item = items[index];
-    layer.innerHTML = `
-      <button class="memory-slideshow-close" type="button" aria-label="Close slideshow">Close ✕</button>
-      <button class="memory-slideshow-nav prev" type="button" aria-label="Previous">‹</button>
-      <div class="memory-slideshow-media">
-        ${viewerMedia(item, true)}
-      </div>
-      <button class="memory-slideshow-nav next" type="button" aria-label="Next">›</button>
-      <div class="memory-slideshow-caption">${index + 1} / ${items.length} · ${escapeHtml(item.name)}</div>`;
-    release = watchViewerMedia(layer.querySelector(".memory-slideshow-media"), () => {
-      if (items.length > 1) {
-        timer = setTimeout(() => {
-          index = (index + 1) % items.length;
-          renderSlide();
-        }, 5000);
-      }
-    });
-    layer.querySelector(".memory-slideshow-close").addEventListener("click", close);
-    layer.querySelector(".prev").addEventListener("click", () => {
-      index = (index - 1 + items.length) % items.length;
-      renderSlide();
-    });
-    layer.querySelector(".next").addEventListener("click", () => {
-      index = (index + 1) % items.length;
-      renderSlide();
-    });
-  };
-  const close = () => {
-    clearTimeout(timer);
-    release?.();
-    layer.remove();
-  };
-  renderSlide();
-}
-async function saveMediaAlerts(event) {
-  const input = event.currentTarget;
-  const newMedia = input.checked;
-  input.disabled = true;
-  try {
-    await api("/api/features", { method: "POST", body: JSON.stringify({
-      action: "notification-preferences", newMedia
-    }) });
-    featureData.notificationPreferences.new_media = Number(newMedia);
-    showGalleryToast(newMedia ? "New media emails enabled." : "New media emails turned off.");
-  } catch (error) {
-    input.checked = !newMedia;
-    showGalleryToast(error.message);
-  } finally {
-    input.disabled = false;
-  }
-}
 function showGalleryToast(message) {
   const toast = document.createElement("div");
   toast.className = "gallery-status-toast";
@@ -946,6 +809,9 @@ function showAdminPanel() {
         </ul></section>
         <section class="access-list"><h3>Approved viewers</h3><ul>
           ${data.viewers.map(viewer => `<li><span>${escapeHtml(viewer.email)}</span><button class="btn btn-quiet remove-viewer" type="button" data-email="${escapeHtml(viewer.email)}">Remove</button></li>`).join("") || "<li>No viewers added yet</li>"}
+        </ul></section>
+        <section class="access-list"><h3>Website activity</h3><ul>
+          ${(data.activity || []).map(activity => `<li><span><strong>${escapeHtml(activity.email)}</strong><small class="request-source">${activity.visit_count} ${activity.visit_count === 1 ? "visit" : "visits"} · ${formatVisitDuration(activity.total_seconds)} total time</small></span><small class="subtle">${escapeHtml(activity.last_visit_at ? new Date(activity.last_visit_at).toLocaleString() : "")}</small></li>`).join("") || "<li>No website visits recorded yet</li>"}
         </ul></section>
         <section class="access-list"><h3>Media database</h3>
           <p class="subtle">${data.activeCount} active media · ${data.deletedCount} deleted metadata records</p>
@@ -1083,7 +949,7 @@ async function resolveEmbeddedDates(items, batches, showProgress = true) {
       // Let the browser start visible thumbnails before background metadata requests.
       await new Promise(resolve => setTimeout(resolve, 500));
       while (queue.length) {
-        while (closeActivePreview || document.querySelector(".lightbox, .memory-slideshow")) {
+        while (closeActivePreview || document.querySelector(".lightbox")) {
           await new Promise(resolve => setTimeout(resolve, 500));
         }
         const batch = queue.shift();
@@ -1176,6 +1042,19 @@ async function loadGallery(silent = false, refresh = false) {
 function openLightbox(index, items = photos) {
   currentIndex = index;
   visiblePhotos = items;
+  for (const offset of [-1, 1]) {
+    const adjacent = items[(index + offset + items.length) % items.length];
+    if (!adjacent) continue;
+    if (/^image\/(?:heic|heif)$/i.test(adjacent.mimeType)) {
+      const preload = document.createElement("img");
+      preload.src = mediaUrl(adjacent, true);
+      continue;
+    }
+    const preload = adjacent.mimeType.startsWith("video/")
+      ? document.createElement("video")
+      : document.createElement("img");
+    preload.src = mediaUrl(adjacent);
+  }
   renderLightbox();
 }
 function renderLightbox() {
@@ -1184,16 +1063,11 @@ function renderLightbox() {
   const favorited = featureData.favorites.some(item => item.file_id === p.id);
   const video = p.mimeType.startsWith("video/");
   const media = viewerMedia(p, false);
-  const sourceHeight = Number(p.height) || 0;
-  const qualityOptions = [1080, 720, 480]
-    .filter(height => sourceHeight >= height)
-    .map(height => `<option value="${height}">${height}p</option>`)
-    .join("");
   const layer = document.createElement("div");
   layer.className = "lightbox";
   layer.innerHTML = `
-    <div class="lightbox-top"><span>${currentIndex+1} of ${visiblePhotos.length}</span><div class="lightbox-actions"><button class="btn" id="rotate-media" type="button">Rotate 90°</button>${video && qualityOptions ? `<label class="video-quality"><span>Resolution</span><select id="video-quality"><option value="source">Highest (${sourceHeight}p)</option>${qualityOptions}</select></label>` : ""}<a class="btn" href="${mediaUrl(p)}?download=1" download="${escapeHtml(p.name)}">Download</a></div></div>
-    <div class="lightbox-main"><button class="nav-btn" id="prev" aria-label="Previous">‹</button><div class="lightbox-media-frame">${media}<button class="mobile-lightbox-close" id="mobile-close-lightbox" type="button" aria-label="Close media"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg></button></div><button class="nav-btn" id="next" aria-label="Next">›</button></div>
+    <div class="lightbox-top"><span>${currentIndex+1} of ${visiblePhotos.length}</span><div class="lightbox-actions"><button class="btn" id="rotate-media" type="button">Rotate 90°</button><a class="btn" href="${mediaUrl(p)}?download=1" download="${escapeHtml(p.name)}">Download</a></div><button class="lightbox-close" id="close-lightbox" type="button" aria-label="Close media"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg></button></div>
+    <div class="lightbox-main"><button class="nav-btn" id="prev" aria-label="Previous">‹</button><div class="lightbox-media-frame" data-width="${Number(p.width) || 0}" data-height="${Number(p.height) || 0}">${media}</div><button class="nav-btn" id="next" aria-label="Next">›</button></div>
     <div class="lightbox-bottom">
       <span>${escapeHtml(photoDateTimeLabel(p))} · ${escapeHtml(formatFileSize(p.sizeBytes))}</span>
       <div class="lightbox-feature-actions">
@@ -1207,7 +1081,7 @@ function renderLightbox() {
   layer.setAttribute("role", "dialog");
   layer.setAttribute("aria-modal", "true");
   layer.setAttribute("aria-label", p.name);
-  layer.querySelector("#mobile-close-lightbox").focus({ preventScroll: true });
+  layer.querySelector("#close-lightbox").focus({ preventScroll: true });
   const close = () => {
     release();
     layer.remove();
@@ -1228,11 +1102,6 @@ function renderLightbox() {
       mediaRotations.set(p.id, degrees);
       applyRotation();
     });
-    layer.querySelector("#video-quality")?.addEventListener("change", event => {
-      if (!mediaElement) return;
-      const selected = event.target.value;
-      mediaElement.style.maxHeight = selected === "source" ? "" : `min(100%, ${selected}px)`;
-    });
   const onKey = event => {
     if (event.key === "Escape") return close();
     if (event.target.matches("select,video,input")) return;
@@ -1247,7 +1116,7 @@ function renderLightbox() {
       renderLightbox();
     }
   };
-  layer.querySelector("#mobile-close-lightbox").addEventListener("click", close);
+  layer.querySelector("#close-lightbox").addEventListener("click", close);
   layer.querySelector("#prev").addEventListener("click", () => {
     close();
     currentIndex = (currentIndex - 1 + visiblePhotos.length) % visiblePhotos.length;
@@ -1284,6 +1153,7 @@ function renderLightbox() {
     if (me.authenticated) {
       galleryUser = me;
       await loadGallery();
+      await startWebsiteVisit();
       return;
     }
   } catch (error) {
@@ -1335,4 +1205,8 @@ function scheduleGalleryRefresh() {
 }
 
 scheduleGalleryRefresh();
-document.addEventListener("visibilitychange", refreshGalleryIfDue);
+document.addEventListener("visibilitychange", () => {
+  refreshGalleryIfDue();
+  if (document.visibilityState === "hidden") endWebsiteVisit();
+});
+if (typeof window !== "undefined") window.addEventListener("pagehide", endWebsiteVisit);

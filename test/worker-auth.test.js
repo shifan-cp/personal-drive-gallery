@@ -320,15 +320,10 @@ test("accounts receive only their own favorites and media alert setting", async 
   await toggle(b, "shared");
   await toggle(a, "shared");
   await toggle(a, "private");
-  const save = await call("/api/features", {
-    cookie:a, method:"POST", body:{action:"notification-preferences", newMedia:false}
-  }, env);
-  assert.equal(save.status, 200);
-  for (const [cookie, file, enabled] of [[a,"private",0],[b,"shared",1]]) {
+  for (const [cookie, file] of [[a,"private"],[b,"shared"]]) {
     const data = await (await call("/api/features", {cookie}, env)).json();
     assert.deepEqual(data, {
-      favorites: [{ file_id: file }],
-      notificationPreferences: { new_media: enabled }
+      favorites: [{ file_id: file }]
     });
   }
   const retired = await call("/api/features", {
@@ -482,46 +477,4 @@ test("upload notices group across days and each admin dismisses only their own s
   upload("4","another@gmail.com","video/mp4");
   assert.equal((await list(one)).length,1);
   assert.equal((await list(two)).length,2);
-});
-
-test("admin previews are separate and welcome emails require an enabled, new grant", async t => {
-  const { sendWelcomePreviews } = await import("../src/worker.js");
-  const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
-  applyGalleryMigrations(db);
-  const { env } = testEnvironment();
-  Object.assign(env, {
-    GMAIL_REFRESH_TOKEN:"mock", GOOGLE_CLIENT_ID:"mock", GOOGLE_CLIENT_SECRET:"mock",
-    DB: {prepare(sql) {
-      const stmt = db.prepare(sql);
-      return {bind: (...params) => ({run: () => ({meta:stmt.run(...params)})})};
-    }}
-  });
-  const messages = [];
-  t.mock.method(globalThis, "fetch", async (url, options) => {
-    if (url.endsWith("/token")) return Response.json({access_token:"mock"});
-    messages.push(Buffer.from(JSON.parse(options.body).raw,"base64url").toString());
-    return Response.json({id:"mock"});
-  });
-  const cookie = await sessionCookie("admin-one@gmail.com");
-  const grant = (route,email) => call("/api/admin/" + route,{method:"POST",cookie,body:{email}},env);
-  assert.equal((await grant("viewers","quiet@gmail.com")).status,200);
-  assert.equal(messages.length,0);
-  await sendWelcomePreviews(env);
-  assert.equal(messages.length,2);
-  for (const [i,email] of ADMIN_EMAILS.split(",").entries()) {
-    assert.equal(messages[i].match(/^To: (.+)$/m)[1],email);
-    assert.match(messages[i],/Subject: \[Admin preview\]/);
-    assert.match(messages[i],/Menu and choose About Little Moments/);
-  }
-  env.WELCOME_EMAILS_ENABLED = "true";
-  for (const route of ["viewers","access-request"]) {
-    const email = route + "@gmail.com";
-    assert.equal((await grant(route,email)).status,200);
-    assert.equal((await grant(route,email)).status,200);
-    assert.equal(messages.at(-1).match(/^To: (.+)$/m)[1],email);
-    assert.ok(messages.at(-1).endsWith(messages[0].split("---\r\n\r\n")[1]));
-  }
-  assert.equal(messages.length,4);
 });
