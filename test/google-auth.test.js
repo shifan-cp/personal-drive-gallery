@@ -36,6 +36,7 @@ test("verifies Google's signature, audience, nonce, and verified Gmail identity"
   const jwks = createLocalJWKSet({ keys: [jwk] });
   const token = await new SignJWT({
     email: "Family.Member@gmail.com",
+    name: "  José  ",
     email_verified: true,
     nonce: "state-nonce"
   })
@@ -49,7 +50,7 @@ test("verifies Google's signature, audience, nonce, and verified Gmail identity"
 
   assert.deepEqual(
     await verifyGoogleIdToken(token, "gallery-client", "state-nonce", jwks),
-    { sub: "google-user-123", email: "family.member@gmail.com" }
+    { sub: "google-user-123", email: "family.member@gmail.com", name: "José" }
   );
   await assert.rejects(verifyGoogleIdToken(token, "wrong-client", "state-nonce", jwks));
   await assert.rejects(verifyGoogleIdToken(token, "gallery-client", "wrong-nonce", jwks));
@@ -74,4 +75,26 @@ test("rejects unverified and non-Gmail Google identities", async () => {
     .sign(privateKey);
 
   await assert.rejects(verifyGoogleIdToken(token, "gallery-client", "state-nonce", jwks));
+});
+
+test("profile lookup uses only the verified account and tolerates missing names", async t => {
+  const { resolveGoogleName } = await import("../src/google-auth.js");
+  const identity = { sub: "abc", email: "viewer@gmail.com", name: null };
+  let profile = { ...identity, email_verified: true, given_name: "Test", family_name: "Viewer" };
+  const mock = t.mock.method(globalThis, "fetch", async () => {
+    if (!profile) throw new Error("offline");
+    return Response.json(profile);
+  });
+  assert.equal(await resolveGoogleName({...identity, name:"Existing"}, "mock"), "Existing");
+  assert.equal(await resolveGoogleName(identity, null), null);
+  assert.equal(mock.mock.callCount(), 0);
+  assert.equal(await resolveGoogleName(identity, "mock"), "Test Viewer");
+  profile.name = "Full Name";
+  assert.equal(await resolveGoogleName(identity, "mock"), "Full Name");
+  profile.sub = "other";
+  assert.equal(await resolveGoogleName(identity, "mock"), null);
+  profile = {...identity, name:"Other", email_verified: false};
+  assert.equal(await resolveGoogleName(identity, "mock"), null);
+  profile = null;
+  assert.equal(await resolveGoogleName(identity, "mock"), null);
 });

@@ -33,5 +33,33 @@ export async function verifyGoogleIdToken(idToken, clientId, nonce, jwks = GOOGL
   ) {
     throw new Error("Google account is not eligible for this gallery");
   }
-  return { sub: payload.sub, email };
+  return { sub: payload.sub, email, name: profileName(payload) };
+}
+
+function profileName(profile) {
+  const full = typeof profile.name === "string" ? profile.name.trim() : "";
+  const parts = [profile.given_name, profile.family_name]
+    .filter(part => typeof part === "string" && part.trim())
+    .map(part => part.trim());
+  return (full || parts.join(" ")).slice(0, 150) || null;
+}
+
+export async function resolveGoogleName(identity, accessToken) {
+  if (identity.name) return identity.name;
+  if (!accessToken) return null;
+  try {
+    const response = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(4000)
+    });
+    if (!response.ok) return null;
+    const profile = await response.json();
+    if (profile.sub !== identity.sub || profile.email_verified !== true ||
+        normalizeGmailAddress(profile.email) !== identity.email) return null;
+    return profileName(profile);
+  } catch {
+    // An unavailable display name must not prevent an approved sign-in.
+    return null;
+  }
 }

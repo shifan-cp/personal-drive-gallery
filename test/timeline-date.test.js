@@ -20,6 +20,18 @@ test("groups UTC timestamps by their India Standard Time date", () => {
   assert.equal(timelineMonthKey("2026-08-30T18:30:00.000Z"), "2026-08");
 });
 
+test("preserved modification time is a fallback after capture and filename dates", () => {
+  const photo = {
+    capturedAt: "2020-05-10T05:00:00.000Z",
+    modifiedTime: "2021-01-10T05:00:00.000Z",
+    driveCreatedAt: "2026-01-10T05:00:00.000Z"
+  };
+  for (const captureDateSource of ["embedded", "drive-capture", "filename"]) {
+    assert.equal(mediaTimelineDate({ ...photo, captureDateSource }), photo.capturedAt);
+  }
+  assert.equal(mediaTimelineDate({ ...photo, captureDateSource: "drive-created" }), photo.modifiedTime);
+});
+
 test("keeps unavailable dates in the unknown group", () => {
   assert.equal(timelineDayKey(null), "unknown");
   assert.equal(timelineMonthKey("not a date"), "unknown");

@@ -1,0 +1,9 @@
+{
+  "name": "Little Moments Family Album",
+  "short_name": "Little Moments",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#eef4ec",
+  "theme_color": "#557a59",
+  "description": "A private family photo and video gallery."
+}

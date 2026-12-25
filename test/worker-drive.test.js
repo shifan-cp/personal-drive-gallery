@@ -120,3 +120,21 @@ test("does not rewrite unchanged media metadata", () => {
     "identity"
   ), true);
 });
+
+test("repeated media requests reuse short-lived Drive metadata and recheck the gallery root", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const files = {
+    clip: { id: "clip", mimeType: "video/mp4", parents: ["subfolder"] },
+    subfolder: { id: "subfolder", mimeType: "application/vnd.google-apps.folder", parents: ["root"] }
+  };
+  const requests = mockDriveFiles(t, files);
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await getMediaFileInGallery("media-token", "root", "clip")).id, "clip");
+  }
+  assert.equal(requests.length, 2);
+  assert.equal(await getMediaFileInGallery("media-token", "another-root", "clip"), null);
+  now += 10001;
+  files.clip.trashed = true;
+  assert.equal(await getMediaFileInGallery("media-token", "root", "clip"), null);
+});

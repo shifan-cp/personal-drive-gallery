@@ -1,3 +1,4 @@
+import { validateUploadBatch } from "../public/upload-validation.js";
 import {
   parseDriveDate,
   readImageCaptureDate,
@@ -6,6 +7,7 @@ import {
 import {
   normalizeGmailAddress,
   parseAdminEmails,
+  resolveGoogleName,
   verifyGoogleIdToken
 } from "./google-auth.js";
 
@@ -81,7 +83,8 @@ async function verifySignedPayload(token, secret) {
     if (!valid) return null;
     const body = parts[0].replaceAll("-", "+").replaceAll("_", "/");
     const padded = body + "=".repeat((4 - body.length % 4) % 4);
-    const payload = JSON.parse(atob(padded));
+    const bytes = Uint8Array.from(atob(padded), c => c.charCodeAt(0));
+    const payload = JSON.parse(new TextDecoder().decode(bytes));
     return payload.exp > Math.floor(Date.now() / 1000) ? payload : null;
   } catch {
     return null;
@@ -102,6 +105,27 @@ function pemToArrayBuffer(pem) {
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   return bytes.buffer;
+}
+async function getOwnerDriveAccessToken(env) {
+  const uploadRefreshToken = env.UPLOAD_REFRESH_TOKEN || env.DRIVE_REFRESH_TOKEN;
+  if (uploadRefreshToken && env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET) {
+    const response = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: env.GOOGLE_CLIENT_ID,
+        client_secret: env.GOOGLE_CLIENT_SECRET,
+        refresh_token: uploadRefreshToken,
+        grant_type: "refresh_token"
+      })
+    });
+    const body = await response.json();
+    if (!response.ok || !body.access_token) {
+      throw new Error(body.error_description || body.error || "Google Drive authorization failed");
+    }
+    return body.access_token;
+  }
+  throw new Error("Owner-authorized Google Drive upload credentials are not configured");
 }
 async function getDriveAccessToken(env) {
   if (cachedDriveToken && Date.now() < cachedDriveTokenExpiresAt - 60_000) return cachedDriveToken;
@@ -143,6 +167,193 @@ async function getDriveAccessToken(env) {
   return cachedDriveToken;
 }
 
+const welcomeSubject = "Welcome to Little Moments - your access is approved";
+const welcomeText = [
+  "Welcome to Little Moments!",
+  "",
+  "You now have access to our private family album. Open the gallery, choose Continue with Google and sign in with the Gmail account that received this message.",
+  "",
+  "https://gallery.example.com/",
+  "",
+  "A few ways to get started",
+  "",
+  "Browse Memory lane by month or year, or choose On this day for a slideshow. Open a photo or video to view or download it.",
+  "",
+  "Tap Favorite to keep a private list. Only you can see your Favorites.",
+  "",
+  "Choose Upload to add photos and videos in original quality, up to 1 GB per batch. You can upload more batches anytime.",
+  "",
+  "Before you share",
+  "",
+  "Approved members can download originals, including any embedded location details. Remove GPS data before uploading if you want to keep it private. Admins see your account and upload counts.",
+  "",
+  "The gallery checks for new items every two hours. Email alerts are on by default. To turn them off, open Menu and uncheck \"Email me about new photos and videos\".",
+  "",
+  "For a quick guide, open Menu and choose About Little Moments.",
+  "",
+  "Enjoy the memories!",
+  "Little Moments"
+].join("\r\n");
+
+export async function sendWelcomePreviews(env, onSent) {
+  for (const admin of parseAdminEmails(env.ADMIN_EMAILS)) {
+    const sent = await sendGalleryEmail(env, admin, "[Admin preview] " + welcomeSubject,
+      "Preview only. No access has changed. Please review the welcome email below.\r\n\r\n---\r\n\r\n" + welcomeText);
+    if (!sent) throw new Error("Gmail sender is not configured");
+    onSent?.();
+  }
+}
+
+async function grantViewerAccess(env, admin, email, ctx) {
+  const result = await env.DB.prepare(
+    "INSERT INTO allowed_viewers (email, added_by) VALUES (?1, ?2) ON CONFLICT(email) DO NOTHING"
+  ).bind(email, admin.email).run();
+  if (env.WELCOME_EMAILS_ENABLED === "true" && result.meta?.changes === 1) {
+    const delivery = sendGalleryEmail(env, email, welcomeSubject, welcomeText)
+      .then(sent => { if (!sent) console.warn("Welcome email sender unavailable"); })
+      .catch(error => console.warn("Welcome email failed", error));
+    if (ctx?.waitUntil) ctx.waitUntil(delivery);
+    else await delivery;
+  }
+  await env.DB.prepare(
+    "UPDATE access_requests SET resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE email = ?1"
+  ).bind(email).run();
+  return json({ ok: true, email });
+}
+
+async function sendAccessRequestEmail(env, requesterEmail, targetEmail = requesterEmail) {
+  const recipients = [...parseAdminEmails(env.ADMIN_EMAILS)].join(", ");
+  const subject = "Little Moments gallery access request";
+  const text = targetEmail === requesterEmail
+    ? [
+        "A Gmail account is requesting access to the Little Moments family album.",
+        "",
+        `Requester: ${requesterEmail}`,
+        "",
+        "Open the Manage Access panel in the gallery:",
+        "https://gallery.example.com/"
+      ].join("\r\n")
+    : [
+        "An approved family album viewer is requesting authorization for another Gmail account.",
+        "",
+        `Requested for: ${targetEmail}`,
+        `Requested by: ${requesterEmail}`,
+        "",
+        "Open the Manage Access panel in the gallery:",
+        "https://gallery.example.com/"
+      ].join("\r\n");
+  return sendGalleryEmail(env, recipients, subject, text);
+}
+
+export async function deliverMediaAlerts(env) {
+  const { results } = await env.DB.prepare(
+    "SELECT email, revision FROM pending_media_alerts ORDER BY rowid LIMIT 20"
+  ).all();
+  for (const { email, revision } of results) {
+    try {
+      const subscription = await env.DB.prepare(
+        "SELECT EXISTS(SELECT 1 FROM allowed_viewers WHERE email = ?1) AS viewer FROM notification_preferences WHERE email = ?1 AND new_media = 1"
+      ).bind(email).first();
+      if (subscription && (subscription.viewer || isAdminEmail(email, env)) && normalizeGmailAddress(email) === email) {
+        const sent = await sendGalleryEmail(env, email, "New memories in Little Moments",
+          "New photos or videos are waiting in your family album.\r\n\r\nhttps://gallery.example.com/\r\n\r\nTo stop these emails, uncheck the email option in the gallery.");
+        if (!sent) throw new Error("Gmail sender is not configured");
+      }
+      await env.DB.prepare("DELETE FROM pending_media_alerts WHERE email = ?1 AND revision = ?2").bind(email, revision).run();
+    } catch (error) {
+      console.error("Could not deliver media alert", error);
+    }
+  }
+}
+
+async function sendGalleryEmail(env, recipients, subject, text) {
+  let accessToken;
+  let sender;
+  const adminEmails = parseAdminEmails(env.ADMIN_EMAILS);
+  if (env.GMAIL_REFRESH_TOKEN && env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET) {
+    sender = normalizeGmailAddress(env.GMAIL_SENDER_EMAIL) ||
+      normalizeGmailAddress(env.GMAIL_DELEGATED_USER) ||
+      [...adminEmails][0];
+    if (!sender) return false;
+    const tokenResponse = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: env.GMAIL_REFRESH_TOKEN,
+        client_id: env.GOOGLE_CLIENT_ID,
+        client_secret: env.GOOGLE_CLIENT_SECRET
+      })
+    });
+    const tokenBody = await tokenResponse.json();
+    if (!tokenResponse.ok || !tokenBody.access_token) {
+      throw new Error(`Gmail token exchange failed (${tokenResponse.status})`);
+    }
+    accessToken = tokenBody.access_token;
+  } else if (env.GMAIL_SERVICE_ACCOUNT_JSON && env.GMAIL_DELEGATED_USER) {
+    const service = parseServiceAccountJson(env.GMAIL_SERVICE_ACCOUNT_JSON);
+    if (!service.client_email || !service.private_key) {
+      throw new Error("GMAIL_SERVICE_ACCOUNT_JSON is missing client_email/private_key");
+    }
+    sender = env.GMAIL_DELEGATED_USER;
+    const now = Math.floor(Date.now() / 1000);
+    const header = b64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+    const claim = b64url(JSON.stringify({
+      iss: service.client_email,
+      sub: env.GMAIL_DELEGATED_USER,
+      scope: "https://www.googleapis.com/auth/gmail.send",
+      aud: "https://oauth2.googleapis.com/token",
+      iat: now,
+      exp: now + 3600
+    }));
+    const unsigned = `${header}.${claim}`;
+    const key = await crypto.subtle.importKey(
+      "pkcs8", pemToArrayBuffer(service.private_key),
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]
+    );
+    const signature = new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, encoder.encode(unsigned)));
+    const assertion = `${unsigned}.${b64url(signature)}`;
+    const tokenResponse = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "urn:ietf:params:jwt-bearer",
+        assertion
+      })
+    });
+    const tokenBody = await tokenResponse.json();
+    if (!tokenResponse.ok || !tokenBody.access_token) {
+      throw new Error(`Gmail token exchange failed (${tokenResponse.status})`);
+    }
+    accessToken = tokenBody.access_token;
+  } else {
+    return false;
+  }
+
+  const mime = [
+    `From: ${sender}`,
+    `To: ${recipients}`,
+    `Subject: ${subject}`,
+    "MIME-Version: 1.0",
+    "Content-Type: text/plain; charset=UTF-8",
+    "",
+    text
+  ].join("\r\n");
+  const encodedMime = b64url(mime);
+  const sendResponse = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({ raw: encodedMime })
+  });
+  if (!sendResponse.ok) {
+    throw new Error(`Gmail send failed (${sendResponse.status})`);
+  }
+  return true;
+}
+
 async function driveListPage(token, query, pageToken) {
   const params = new URLSearchParams({
     q: query,
@@ -156,7 +367,11 @@ async function driveListPage(token, query, pageToken) {
   if (!response.ok) throw new Error(`Drive list failed (${response.status})`);
   return response.json();
 }
+// Reuse only completed metadata lookups within one Worker isolate. Never cache media or user sessions.
+const recentDriveMetadata = new Map();
 async function driveFileMetadata(token, fileId) {
+  const cached = recentDriveMetadata.get(fileId);
+  if (cached && cached.token === token && cached.until > Date.now()) return cached.file;
   const params = new URLSearchParams({ fields: "id,name,mimeType,parents,trashed,thumbnailLink" });
   const response = await fetch(
     `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?${params}`,
@@ -164,7 +379,12 @@ async function driveFileMetadata(token, fileId) {
   );
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`Drive metadata lookup failed (${response.status})`);
-  return response.json();
+  const file = await response.json();
+  if (file.id === fileId && !file.trashed) {
+    if (recentDriveMetadata.size >= 256) recentDriveMetadata.delete(recentDriveMetadata.keys().next().value);
+    recentDriveMetadata.set(fileId, { token, file, until: Date.now() + 10000 });
+  }
+  return file;
 }
 export function isSafeMediaMimeType(mimeType) {
   if (typeof mimeType !== "string") return false;
@@ -291,6 +511,18 @@ async function mediaIdentityKey(item) {
   );
   return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
 }
+export async function initializeMediaAlerts(env) {
+  // The insert trigger queues email only for accounts with an enabled preference.
+  // Never overwrite an explicit choice, even after access is restored.
+  const admins = [...parseAdminEmails(env.ADMIN_EMAILS)];
+  await env.DB.prepare(`
+    INSERT INTO notification_preferences (email, new_media)
+    SELECT email, 1 FROM allowed_viewers
+    UNION SELECT value, 1 FROM json_each(?1) WHERE 1
+    ON CONFLICT(email) DO NOTHING
+  `).bind(JSON.stringify(admins)).run();
+}
+
 async function syncMediaMetadata(env, token) {
   if (!env.DB) throw new Error("D1 binding DB is not configured");
   const files = await listGalleryFiles(env, token);
@@ -304,6 +536,9 @@ async function syncMediaMetadata(env, token) {
   const existingById = new Map(
     (existingMedia.results || []).map(row => [row.file_id, row])
   );
+  if (files.some(file => !existingById.has(file.id))) {
+    await initializeMediaAlerts(env);
+  }
 
   const writeStatements = [];
   const staleStatements = [];
@@ -380,28 +615,6 @@ async function syncMediaMetadata(env, token) {
     await env.DB.batch(staleStatements.slice(index, index + 100));
   }
   return files.length;
-}
-async function createMediaDateBatches(files, secret) {
-  const pending = files.filter(file => {
-    const hasDriveCaptureDate = Boolean(parseDriveDate(file.imageMediaMetadata?.time));
-    return file.mimeType.startsWith("video/") || !hasDriveCaptureDate;
-  });
-  const batches = [];
-  for (let index = 0; index < pending.length; index += MEDIA_DATE_BATCH_SIZE) {
-    const batchFiles = pending.slice(index, index + MEDIA_DATE_BATCH_SIZE).map(file => ({
-      id: file.id,
-      mimeType: file.mimeType,
-      size: Number(file.size) || 0,
-      modifiedTime: file.modifiedTime || ""
-    }));
-    const token = await signSession({
-      sub: "media-date-batch",
-      files: batchFiles,
-      exp: Math.floor(Date.now() / 1000) + 60 * 30
-    }, secret);
-    batches.push({ ids: batchFiles.map(file => file.id), token });
-  }
-  return batches;
 }
 async function createCachedMediaDateBatches(files, secret) {
   const pending = files.filter(file => file.needsEmbeddedDate);
@@ -502,9 +715,11 @@ function redirectResponse(location, cookies = []) {
   for (const cookie of cookies) headers.append("set-cookie", cookie);
   return new Response(null, { status: 302, headers });
 }
-function loginRedirect(request, error, cookies = []) {
+function loginRedirect(request, error, cookies = [], details = {}) {
   const url = new URL("/", request.url);
   if (error) url.searchParams.set("error", error);
+  if (details.email) url.searchParams.set("email", details.email);
+  if (details.requestSent) url.searchParams.set("request", "sent");
   return redirectResponse(`${url.pathname}${url.search}`, cookies);
 }
 function randomUrlToken() {
@@ -541,7 +756,7 @@ async function beginGoogleSignIn(request, env) {
     client_id: env.GOOGLE_CLIENT_ID,
     redirect_uri: callbackUrl,
     response_type: "code",
-    scope: "openid email",
+    scope: "openid email profile",
     state,
     nonce,
     code_challenge: challenge,
@@ -601,11 +816,18 @@ async function finishGoogleSignIn(request, env) {
     const allowed = await env.DB.prepare(
       "SELECT email FROM allowed_viewers WHERE email = ?1"
     ).bind(identity.email).first();
-    if (!allowed) return loginRedirect(request, "not-authorized", [clearStateCookie, clearSessionCookie]);
+    if (!allowed) {
+      return loginRedirect(
+        request,
+        "not-authorized",
+        [clearStateCookie, clearSessionCookie],
+        { email: identity.email }
+      );
+    }
   }
   const session = await signSession({
     sub: "gallery",
-    googleSub: identity.sub,
+    name: await resolveGoogleName(identity, tokens.access_token),
     email: identity.email,
     exp: Math.floor(Date.now() / 1000) + SESSION_MAX_AGE
   }, env.SESSION_SECRET);
@@ -620,15 +842,13 @@ async function getAuthenticatedUser(request, env) {
   if (payload?.sub !== "gallery" || typeof payload.email !== "string") return null;
   const email = normalizeGmailAddress(payload.email);
   if (!email) return null;
-  const userId = typeof payload.googleSub === "string" && payload.googleSub
-    ? payload.googleSub
-    : email;
-  if (parseAdminEmails(env.ADMIN_EMAILS).has(email)) return { email, userId, isAdmin: true };
+  const name = typeof payload.name === "string" ? payload.name : null;
+  if (parseAdminEmails(env.ADMIN_EMAILS).has(email)) return { email, name, isAdmin: true };
   if (!env.DB) throw new Error("D1 binding DB is not configured");
   const allowed = await env.DB.prepare(
     "SELECT email FROM allowed_viewers WHERE email = ?1"
   ).bind(email).first();
-  return allowed ? { email, userId, isAdmin: false } : null;
+  return allowed ? { email, name, isAdmin: false } : null;
 }
 async function requireAdmin(request, env) {
   const user = await getAuthenticatedUser(request, env);
@@ -655,14 +875,8 @@ async function serveMedia(request, env, fileId, thumbnail = false, download = fa
 
   let upstream;
   if (thumbnail) {
-    if (!file.thumbnailLink) {
-      // Fallback to the original file if Google has no thumbnail.
-      upstream = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`, {
-        headers: { authorization: `Bearer ${token}` }
-      });
-    } else {
-      upstream = await fetch(file.thumbnailLink, { headers: { authorization: `Bearer ${token}` } });
-    }
+    if (!file.thumbnailLink) return json({ error: "Thumbnail unavailable" }, 404);
+    upstream = await fetch(file.thumbnailLink, { headers: { authorization: `Bearer ${token}` } });
   } else {
     const headers = {};
     const range = request.headers.get("Range");
@@ -723,9 +937,200 @@ export default {
         const user = await getAuthenticatedUser(request, env);
         return json({
           authenticated: Boolean(user),
+          name: user?.name || null,
           email: user?.email || null,
           isAdmin: Boolean(user?.isAdmin)
         });
+      }
+
+      if (url.pathname === "/api/features" && request.method === "GET") {
+        const user = await getAuthenticatedUser(request, env);
+        if (!user) return json({ error: "Unauthorized" }, 401);
+        if (!env.DB) throw new Error("D1 binding DB is not configured");
+        const [favorites, preferences] = await Promise.all([
+          env.DB.prepare("SELECT file_id FROM favorites WHERE email = ?1").bind(user.email).all(),
+          env.DB.prepare("SELECT new_media FROM notification_preferences WHERE email = ?1").bind(user.email).first()
+        ]);
+        return json({
+          favorites: favorites.results || [],
+          notificationPreferences: preferences || { new_media: 1 }
+        });
+      }
+
+      if (url.pathname === "/api/features" && request.method === "POST") {
+        const user = await getAuthenticatedUser(request, env);
+        if (!user) return json({ error: "Unauthorized" }, 401);
+        if (!env.DB) throw new Error("D1 binding DB is not configured");
+        let body;
+        try { body = await request.json(); }
+        catch { return json({ error: "Invalid feature request" }, 400); }
+        const action = body?.action;
+
+        if (action === "favorite") {
+          const fileId = typeof body.fileId === "string" ? body.fileId : "";
+          if (!fileId) return json({ error: "Select a media item" }, 400);
+          const existing = await env.DB.prepare("SELECT file_id FROM favorites WHERE email = ?1 AND file_id = ?2").bind(user.email, fileId).first();
+          if (existing) await env.DB.prepare("DELETE FROM favorites WHERE email = ?1 AND file_id = ?2").bind(user.email, fileId).run();
+          else await env.DB.prepare("INSERT INTO favorites (email, file_id) VALUES (?1, ?2)").bind(user.email, fileId).run();
+          return json({ ok: true, favorited: !existing });
+        }
+
+        if (action === "notification-preferences") {
+          await env.DB.prepare(
+            "INSERT INTO notification_preferences (email, new_media) VALUES (?1, ?2) ON CONFLICT(email) DO UPDATE SET new_media = ?2, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
+          ).bind(user.email, body.newMedia === true ? 1 : 0).run();
+          return json({ ok: true });
+        }
+
+        return json({ error: "Unknown feature action" }, 400);
+      }
+
+      if (url.pathname === "/api/upload/start" && request.method === "POST") {
+        const user = await getAuthenticatedUser(request, env);
+        if (!user) return json({ error: "Unauthorized" }, 401);
+        if (!env.DB) throw new Error("D1 binding DB is not configured");
+        let body;
+        try { body = await request.json(); }
+        catch { return json({ error: "Invalid upload details" }, 400); }
+        const name = typeof body.name === "string" ? body.name.trim().slice(0, 255) : "";
+        const mimeType = typeof body.mimeType === "string" ? body.mimeType : "";
+        const sizeBytes = Number(body.sizeBytes);
+        // Older clients may omit the timestamp. Never substitute the upload time for a capture date.
+        const modifiedTime = Number.isSafeInteger(body.lastModified) &&
+          body.lastModified >= -62135596800000 && body.lastModified <= 253402300799999
+          ? new Date(body.lastModified).toISOString() : null;
+        if (!name || !mimeType) return json({ error: "Photo or video details are required" }, 400);
+        try { validateUploadBatch([{ type: mimeType, size: sizeBytes }]); }
+        catch (error) { return json({ error: error.message }, 400); }
+        const token = crypto.randomUUID();
+        await env.DB.prepare(
+          "INSERT INTO upload_sessions (id, email, name, mime_type, size_bytes, status) VALUES (?1, ?2, ?3, ?4, ?5, 'initializing')"
+        ).bind(token, user.email, name, mimeType, sizeBytes).run();
+        try {
+          const accessToken = await getOwnerDriveAccessToken(env);
+          const response = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              "Content-Type": "application/json; charset=UTF-8",
+              "X-Upload-Content-Type": mimeType,
+              "X-Upload-Content-Length": String(sizeBytes)
+            },
+            body: JSON.stringify({
+              name,
+              mimeType,
+              ...(modifiedTime ? { modifiedTime } : {}),
+              ...((env.UPLOAD_FOLDER_ID || env.DRIVE_FOLDER_ID) ? { parents: [env.UPLOAD_FOLDER_ID || env.DRIVE_FOLDER_ID] } : {})
+            })
+          });
+          const location = response.headers.get("location");
+          if (!response.ok || !location) throw new Error("Upload initialization failed");
+          await env.DB.prepare(
+            "UPDATE upload_sessions SET resumable_uri = ?1, status = 'uploading', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?2"
+          ).bind(location, token).run();
+          return json({ ok: true, uploadId: token });
+        } catch {
+          await env.DB.prepare(
+            "UPDATE upload_sessions SET status = 'failed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1"
+          ).bind(token).run();
+          return json({ error: "Could not start the upload. Please retry." }, 502);
+        }
+      }
+
+      if (url.pathname === "/api/upload/chunk" && request.method === "PUT") {
+        const user = await getAuthenticatedUser(request, env);
+        if (!user) return json({ error: "Unauthorized" }, 401);
+        if (!env.DB) throw new Error("D1 binding DB is not configured");
+        const uploadId = url.searchParams.get("uploadId");
+        const offset = Number(url.searchParams.get("offset"));
+        if (!uploadId || !Number.isSafeInteger(offset) || offset < 0) {
+          return json({ error: "Invalid upload chunk" }, 400);
+        }
+        const session = await env.DB.prepare(
+          "SELECT email, mime_type, size_bytes, uploaded_bytes, resumable_uri, status FROM upload_sessions WHERE id = ?1"
+        ).bind(uploadId).first();
+        if (!session) return json({ error: "Upload session not found" }, 404);
+        if (session.email !== user.email) return json({ error: "Unauthorized upload session" }, 403);
+        if (session.status !== "uploading" || !session.resumable_uri) {
+          return json({ error: "Upload session is no longer active" }, 409);
+        }
+        if (offset !== Number(session.uploaded_bytes)) {
+          return json({ error: "Upload chunk is out of sequence", expected: Number(session.uploaded_bytes), received: offset }, 409);
+        }
+        const bytes = new Uint8Array(await request.arrayBuffer());
+        if (!bytes.length || bytes.length > 8 * 1024 * 1024) {
+          return json({ error: "Upload chunks must be between 1 byte and 8 MB" }, 400);
+        }
+        const end = offset + bytes.length - 1;
+        if (end >= Number(session.size_bytes)) {
+          if (offset + bytes.length !== Number(session.size_bytes)) {
+            return json({ error: "Upload content does not match the declared size" }, 400);
+          }
+        }
+        try {
+          const accessToken = await getOwnerDriveAccessToken(env);
+          const response = await fetch(session.resumable_uri, {
+            method: "PUT",
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              "Content-Type": session.mime_type,
+              "Content-Length": String(bytes.length),
+              "Content-Range": `bytes ${offset}-${end}/${session.size_bytes}`
+            },
+            body: bytes
+          });
+          const uploadedBytes = offset + bytes.length;
+          if (response.status === 308) {
+            await env.DB.prepare(
+              "UPDATE upload_sessions SET uploaded_bytes = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?2"
+            ).bind(uploadedBytes, uploadId).run();
+            return json({ ok: true, uploadedBytes, complete: false });
+          }
+          if (!response.ok) throw new Error("Upload transfer failed");
+          const uploaded = await response.json();
+          await env.DB.prepare(
+            "UPDATE upload_sessions SET uploaded_bytes = ?1, drive_file_id = ?2, uploader_name = ?4, status = 'complete', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?3"
+          ).bind(uploadedBytes, uploaded.id || null, uploadId, user.name).run();
+          return json({ ok: true, uploadedBytes, complete: true });
+        } catch {
+          await env.DB.prepare(
+            "UPDATE upload_sessions SET status = 'failed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1"
+          ).bind(uploadId).run();
+          return json({ error: "Upload interrupted. Please retry." }, 502);
+        }
+      }
+
+      if (url.pathname === "/api/upload/status" && request.method === "GET") {
+        const user = await getAuthenticatedUser(request, env);
+        if (!user) return json({ error: "Unauthorized" }, 401);
+        const uploadId = url.searchParams.get("uploadId");
+        const session = await env.DB.prepare(
+          "SELECT email, size_bytes, uploaded_bytes, status FROM upload_sessions WHERE id = ?1"
+        ).bind(uploadId).first();
+        if (!session) return json({ error: "Upload session not found" }, 404);
+        if (session.email !== user.email) return json({ error: "Unauthorized upload session" }, 403);
+        const { size_bytes, uploaded_bytes, status } = session;
+        return json({ size_bytes, uploaded_bytes, status });
+      }
+
+      if (url.pathname === "/api/admin/upload-notices/dismiss" && request.method === "POST") {
+        const admin = await requireAdmin(request, env);
+        if (!admin) return json({ error: "Unauthorized" }, 401);
+        const body = await request.json().catch(() => null);
+        const uploader = normalizeGmailAddress(body?.email);
+        if (!uploader || ![body.photos, body.videos].every(n => Number.isSafeInteger(n) && n >= 0)) {
+          return json({ error: "Invalid upload notice" }, 400);
+        }
+        // Only acknowledge what was displayed. Later arrivals stay visible.
+        await env.DB.prepare(`
+          INSERT INTO dismissed_uploads (admin_email, uploader, photos, videos)
+          SELECT ?1, email, ?3, ?4 FROM upload_totals
+          WHERE email = ?2 AND photos >= ?3 AND videos >= ?4
+          ON CONFLICT(admin_email, uploader) DO UPDATE SET
+            photos = max(dismissed_uploads.photos, excluded.photos),
+            videos = max(dismissed_uploads.videos, excluded.videos)
+        `).bind(admin.email, uploader, body.photos, body.videos).run();
+        return json({ ok: true });
       }
 
       if (url.pathname === "/api/admin/viewers") {
@@ -736,7 +1141,32 @@ export default {
           const result = await env.DB.prepare(
             "SELECT email, added_by, created_at FROM allowed_viewers ORDER BY created_at DESC"
           ).all();
-          return json({ admins: [...parseAdminEmails(env.ADMIN_EMAILS)], viewers: result.results || [] });
+          const notices = await env.DB.prepare(`
+            SELECT u.email, u.display_name, u.photos, u.videos,
+              u.photos - coalesce(d.photos, 0) AS new_photos,
+              u.videos - coalesce(d.videos, 0) AS new_videos
+            FROM upload_totals u LEFT JOIN dismissed_uploads d
+              ON d.uploader = u.email AND d.admin_email = ?1
+            WHERE u.photos > coalesce(d.photos, 0) OR u.videos > coalesce(d.videos, 0)
+            ORDER BY u.last_at DESC
+          `).bind(admin.email).all();
+          let requests = { results: [] };
+          let accessRequestsTableAvailable = true;
+          try {
+            requests = await env.DB.prepare(
+              "SELECT email, requested_at, requested_by FROM access_requests WHERE resolved_at IS NULL ORDER BY requested_at DESC"
+            ).all();
+          } catch (error) {
+            accessRequestsTableAvailable = false;
+            console.error("Access-request table is unavailable; migration 0007 may be required", error);
+          }
+          return json({
+            admins: [...parseAdminEmails(env.ADMIN_EMAILS)],
+            viewers: result.results || [],
+            uploadNotices: notices.results || [],
+            accessRequests: requests.results || [],
+            accessRequestsTableAvailable
+          });
         }
         if (request.method === "POST") {
           let body;
@@ -745,10 +1175,7 @@ export default {
           const email = normalizeGmailAddress(body?.email);
           if (!email) return json({ error: "Only Gmail addresses can be added" }, 400);
           if (isAdminEmail(email, env)) return json({ error: "That address is already an administrator" }, 409);
-          await env.DB.prepare(
-            "INSERT INTO allowed_viewers (email, added_by) VALUES (?1, ?2) ON CONFLICT(email) DO NOTHING"
-          ).bind(email, admin.email).run();
-          return json({ ok: true, email });
+          return await grantViewerAccess(env, admin, email, ctx);
         }
         if (request.method === "DELETE") {
           let body;
@@ -759,6 +1186,75 @@ export default {
           if (isAdminEmail(email, env)) return json({ error: "Administrator access is managed separately" }, 409);
           await env.DB.prepare("DELETE FROM allowed_viewers WHERE email = ?1").bind(email).run();
           return json({ ok: true });
+        }
+        return json({ error: "Method not allowed" }, 405);
+      }
+
+      if (url.pathname === "/api/access-request" && request.method === "POST") {
+        if (!env.DB) throw new Error("D1 binding DB is not configured");
+        let body;
+        try { body = await request.json(); }
+        catch { return json({ error: "Enter a valid Gmail address" }, 400); }
+        const email = normalizeGmailAddress(body?.email);
+        if (!email) return json({ error: "Only Gmail addresses can request access" }, 400);
+        try {
+          await env.DB.prepare(
+            "INSERT INTO access_requests (email) VALUES (?1) ON CONFLICT(email) DO UPDATE SET resolved_at = NULL"
+          ).bind(email).run();
+        } catch (error) {
+          console.error("Could not store access request; applying migration 0007 may be required", error);
+        }
+        try { await sendAccessRequestEmail(env, email); }
+        catch (error) { console.error("Could not send access-request email", error); }
+        return json({ ok: true, email });
+      }
+
+      if (url.pathname === "/api/request-viewer" && request.method === "POST") {
+        const user = await getAuthenticatedUser(request, env);
+        if (!user) return json({ error: "Unauthorized" }, 401);
+        if (!env.DB) throw new Error("D1 binding DB is not configured");
+        let body;
+        try { body = await request.json(); }
+        catch { return json({ error: "Enter a valid Gmail address" }, 400); }
+        const email = normalizeGmailAddress(body?.email);
+        if (!email) return json({ error: "Only Gmail addresses can be requested" }, 400);
+        if (isAdminEmail(email, env)) return json({ error: "That address is already an administrator" }, 409);
+        const existingViewer = await env.DB.prepare(
+          "SELECT email FROM allowed_viewers WHERE email = ?1"
+        ).bind(email).first();
+        if (existingViewer) return json({ error: "That Gmail address already has access" }, 409);
+        try {
+          await env.DB.prepare(
+            "INSERT INTO access_requests (email, requested_by) VALUES (?1, ?2) ON CONFLICT(email) DO UPDATE SET requested_by = ?2, requested_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), resolved_at = NULL"
+          ).bind(email, user.email).run();
+        } catch (error) {
+          console.error("Could not store viewer authorization request; applying migration 0008 may be required", error);
+          return json({ error: "Access-request storage is not initialized" }, 503);
+        }
+        try { await sendAccessRequestEmail(env, user.email, email); }
+        catch (error) { console.error("Could not send viewer authorization request email", error); }
+        return json({ ok: true, email, requestedBy: user.email });
+      }
+
+      if (url.pathname === "/api/admin/access-request") {
+        const admin = await requireAdmin(request, env);
+        if (!admin) return json({ error: "Unauthorized" }, 401);
+        if (!env.DB) throw new Error("D1 binding DB is not configured");
+        let body;
+        try { body = await request.json(); }
+        catch { return json({ error: "Select a valid Gmail address" }, 400); }
+        const email = normalizeGmailAddress(body?.email);
+        if (!email) return json({ error: "Only Gmail addresses can be processed" }, 400);
+
+        if (request.method === "POST") {
+          if (isAdminEmail(email, env)) return json({ error: "That address is already an administrator" }, 409);
+          return await grantViewerAccess(env, admin, email, ctx);
+        }
+        if (request.method === "DELETE") {
+          await env.DB.prepare(
+            "UPDATE access_requests SET resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE email = ?1"
+          ).bind(email).run();
+          return json({ ok: true, email });
         }
         return json({ error: "Method not allowed" }, 405);
       }
@@ -884,6 +1380,7 @@ export default {
       try {
         const token = await getDriveAccessToken(env);
         await syncMediaMetadata(env, token);
+        await deliverMediaAlerts(env);
       } catch (error) {
         console.warn("Scheduled Drive sync could not update cached metadata", error);
       }

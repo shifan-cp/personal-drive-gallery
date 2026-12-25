@@ -1,3 +1,4 @@
+import { applyGalleryMigrations } from "../test-support/gallery-db.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker, { parseServiceAccountJson } from "../src/worker.js";
@@ -5,9 +6,10 @@ import worker, { parseServiceAccountJson } from "../src/worker.js";
 const SESSION_SECRET = "test-session-secret";
 const ADMIN_EMAILS = "admin-one@gmail.com,admin-two@gmail.com";
 
-async function sessionCookie(email) {
+async function sessionCookie(email, name) {
   const body = Buffer.from(JSON.stringify({
     sub: "gallery",
+    name,
     email,
     exp: Math.floor(Date.now() / 1000) + 60
   })).toString("base64url");
@@ -32,6 +34,7 @@ function testEnvironment(initialViewers = []) {
     added_by: "admin-one@gmail.com",
     created_at: "2026-01-01T00:00:00.000Z"
   }]));
+  const accessRequests = new Map();
   const DB = {
     prepare(sql) {
       let params = [];
@@ -42,19 +45,37 @@ function testEnvironment(initialViewers = []) {
         },
         async first() {
           const email = params[0];
+          if (sql.includes("FROM access_requests")) {
+            return accessRequests.get(email) || null;
+          }
           return viewers.get(email) || null;
         },
         async all() {
+          if (sql.includes("FROM access_requests")) {
+            return { results: [...accessRequests.values()].filter(request => !request.resolved_at) };
+          }
           return { results: [...viewers.values()] };
         },
         async run() {
-          if (sql.startsWith("INSERT")) {
+          if (sql.startsWith("INSERT INTO access_requests")) {
+            const [email, requestedBy] = params;
+            accessRequests.set(email, {
+              email,
+              requested_at: "2026-01-01T00:00:00.000Z",
+              requested_by: requestedBy || null,
+              resolved_at: null
+            });
+          } else if (sql.startsWith("INSERT")) {
             const [email, addedBy] = params;
             if (!viewers.has(email)) viewers.set(email, {
               email,
               added_by: addedBy,
               created_at: "2026-01-01T00:00:00.000Z"
             });
+          } else if (sql.startsWith("UPDATE access_requests")) {
+            const [email] = params;
+            const request = accessRequests.get(email);
+            if (request) request.resolved_at = "2026-01-01T00:00:00.000Z";
           } else if (sql.startsWith("DELETE")) {
             viewers.delete(params[0]);
           }
@@ -65,6 +86,7 @@ function testEnvironment(initialViewers = []) {
   };
   return {
     viewers,
+    accessRequests,
     env: { DB, SESSION_SECRET, ADMIN_EMAILS }
   };
 }
@@ -146,6 +168,103 @@ test("admin can add Gmail viewers, rejects other domains, and revoke access imme
   assert.equal((await call("/api/media/file-id", { cookie: viewerCookie }, env)).status, 401);
 });
 
+test("approved users can load gallery feature metadata and favorites", async () => {
+  const { env } = testEnvironment(["family.member@gmail.com"]);
+  const viewerCookie = await sessionCookie("family.member@gmail.com");
+  const features = await call("/api/features", { cookie: viewerCookie }, env);
+  assert.equal(features.status, 200);
+  assert.equal(Array.isArray((await features.json()).favorites), true);
+
+  const favorited = await call("/api/features", {
+    method: "POST",
+    cookie: viewerCookie,
+    body: { action: "favorite", fileId: "drive-file-1" }
+  }, env);
+  assert.equal(favorited.status, 200);
+});
+
+test("approved users can request authorization for others and admins can approve or reject them", async () => {
+  const { env, accessRequests, viewers } = testEnvironment(["family.member@gmail.com"]);
+  const viewerCookie = await sessionCookie("family.member@gmail.com");
+
+  const submitted = await call("/api/request-viewer", {
+    method: "POST",
+    cookie: viewerCookie,
+    body: { email: "New.Member@gmail.com" }
+  }, env);
+  assert.equal(submitted.status, 200);
+  assert.equal((await submitted.json()).requestedBy, "family.member@gmail.com");
+  assert.equal(accessRequests.get("new.member@gmail.com").requested_by, "family.member@gmail.com");
+
+  const unauthorized = await call("/api/request-viewer", {
+    method: "POST",
+    body: { email: "another@gmail.com" }
+  }, env);
+  assert.equal(unauthorized.status, 401);
+
+  const adminCookie = await sessionCookie("admin-one@gmail.com");
+  const approved = await call("/api/admin/access-request", {
+    method: "POST",
+    cookie: adminCookie,
+    body: { email: "new.member@gmail.com" }
+  }, env);
+  assert.equal(approved.status, 200);
+  assert.equal(viewers.has("new.member@gmail.com"), true);
+
+  await call("/api/request-viewer", {
+    method: "POST",
+    cookie: viewerCookie,
+    body: { email: "Rejected.Member@gmail.com" }
+  }, env);
+  const rejected = await call("/api/admin/access-request", {
+    method: "DELETE",
+    cookie: adminCookie,
+    body: { email: "rejected.member@gmail.com" }
+  }, env);
+  assert.equal(rejected.status, 200);
+  assert.equal(viewers.has("rejected.member@gmail.com"), false);
+});
+
+test("non-admin user can submit an access request and an administrator can approve or dismiss it", async () => {
+  const { env, accessRequests, viewers } = testEnvironment();
+
+  const submitted = await call("/api/access-request", {
+    method: "POST",
+    body: { email: "Pending.User@gmail.com" }
+  }, env);
+  assert.equal(submitted.status, 200);
+  assert.equal((await submitted.json()).email, "pending.user@gmail.com");
+  assert.equal(accessRequests.has("pending.user@gmail.com"), true);
+
+  const invalid = await call("/api/access-request", {
+    method: "POST",
+    body: { email: "person@example.com" }
+  }, env);
+  assert.equal(invalid.status, 400);
+
+  const adminCookie = await sessionCookie("admin-one@gmail.com");
+  const approved = await call("/api/admin/access-request", {
+    method: "POST",
+    cookie: adminCookie,
+    body: { email: "pending.user@gmail.com" }
+  }, env);
+  assert.equal(approved.status, 200);
+  assert.equal(viewers.has("pending.user@gmail.com"), true);
+  assert.equal(accessRequests.get("pending.user@gmail.com").resolved_at !== null, true);
+
+  await call("/api/access-request", {
+    method: "POST",
+    body: { email: "dismiss.me@gmail.com" }
+  }, env);
+  const dismissed = await call("/api/admin/access-request", {
+    method: "DELETE",
+    cookie: adminCookie,
+    body: { email: "dismiss.me@gmail.com" }
+  }, env);
+  assert.equal(dismissed.status, 200);
+  assert.equal(viewers.has("dismiss.me@gmail.com"), false);
+});
+
 test("viewer cannot modify the allowlist and administrator access cannot be revoked there", async () => {
   const { env } = testEnvironment(["viewer@gmail.com"]);
   const viewerCookie = await sessionCookie("viewer@gmail.com");
@@ -161,4 +280,248 @@ test("viewer cannot modify the allowlist and administrator access cannot be revo
     cookie: adminCookie,
     body: { email: "admin-one@gmail.com" }
   }, env)).status, 409);
+});
+
+test("profiles return the current account name and support older sessions", async () => {
+  const email = "family.member@gmail.com";
+  const { env } = testEnvironment([email]);
+  for (const name of ["മീന", undefined]) {
+    const cookie = await sessionCookie(email, name);
+    const user = await (await call("/api/me", { cookie }, env)).json();
+    assert.equal(user.name, name ?? null);
+    assert.equal(user.email, email);
+  }
+  const guest = await (await call("/api/me", {}, env)).json();
+  assert.equal(guest.name, null);
+  assert.equal(guest.email, null);
+});
+
+test("accounts receive only their own favorites and media alert setting", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  applyGalleryMigrations(db);
+  const { env } = testEnvironment();
+  env.DB = { prepare(sql) {
+    const stmt = db.prepare(sql);
+    const bind = (...params) => ({
+      first: () => stmt.get(...params),
+      all: () => ({ results: stmt.all(...params) }),
+      run: () => stmt.run(...params)
+    });
+    return { bind, ...bind() };
+  }};
+  const [a, b] = await Promise.all(ADMIN_EMAILS.split(",").map(email => sessionCookie(email)));
+  async function toggle(cookie, fileId) {
+    const response = await call("/api/features", {cookie, method:"POST", body:{action:"favorite", fileId}}, env);
+    assert.equal(response.status, 200);
+  }
+  await toggle(a, "shared");
+  await toggle(b, "shared");
+  await toggle(a, "shared");
+  await toggle(a, "private");
+  const save = await call("/api/features", {
+    cookie:a, method:"POST", body:{action:"notification-preferences", newMedia:false}
+  }, env);
+  assert.equal(save.status, 200);
+  for (const [cookie, file, enabled] of [[a,"private",0],[b,"shared",1]]) {
+    const data = await (await call("/api/features", {cookie}, env)).json();
+    assert.deepEqual(data, {
+      favorites: [{ file_id: file }],
+      notificationPreferences: { new_media: enabled }
+    });
+  }
+  const retired = await call("/api/features", {
+    cookie:a, method:"POST", body:{action:"activity"}
+  }, env);
+  assert.equal(retired.status, 400);
+  assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE name = 'activity_log'").get(), undefined);
+});
+
+test("upload responses keep Drive links, IDs and provider errors server-side", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  applyGalleryMigrations(db);
+  const { env } = testEnvironment();
+  Object.assign(env, {
+    UPLOAD_FOLDER_ID: "private-folder", UPLOAD_REFRESH_TOKEN: "mock",
+    GOOGLE_CLIENT_ID: "mock", GOOGLE_CLIENT_SECRET: "mock",
+    DB: { prepare(sql) {
+      const stmt = db.prepare(sql);
+      return { bind: (...args) => ({ first: () => stmt.get(...args), run: () => stmt.run(...args) }) };
+    }}
+  });
+  const cookie = await sessionCookie("admin-one@gmail.com");
+  const link = "https://drive.example/folders/private-folder";
+  let mode = "start-error";
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url.endsWith("/token")) return Response.json({ access_token: "mock" });
+    if (options.method === "POST") {
+      if (mode === "start-error") return new Response(link, {status:403});
+      return new Response(null, {headers:{location:link + "/session"}});
+    }
+    if (mode === "chunk-error") return new Response(link, {status:403});
+    if (mode === "throw") throw new Error(link);
+    return Response.json({ id:"private-file", parents:["private-folder"], webViewLink:link });
+  });
+  const start = () => call("/api/upload/start", {
+    method:"POST", cookie, body:{name:"photo.jpg",mimeType:"image/jpeg",sizeBytes:1}
+  }, env);
+  const failed = await start();
+  assert.equal(failed.status,502);
+  assert.doesNotMatch(await failed.text(), /private-folder/);
+  for (mode of ["chunk-error","throw","success"]) {
+    const started = await (await start()).json();
+    assert.deepEqual(Object.keys(started).sort(), ["ok","uploadId"]);
+    const query = "?uploadId=" + started.uploadId;
+    const response = await worker.fetch(new Request("https://gallery.test/api/upload/chunk" + query + "&offset=0", {
+      method:"PUT",headers:{cookie},body:new Uint8Array([1])
+    }), env);
+    if (mode !== "success") {
+      assert.equal(response.status,502);
+      assert.doesNotMatch(await response.text(), /private-folder/);
+      continue;
+    }
+    assert.deepEqual(await response.json(), { ok:true, uploadedBytes:1, complete:true });
+    const status = await call("/api/upload/status" + query, {cookie}, env);
+    assert.deepEqual(await status.json(), {size_bytes:1, uploaded_bytes:1, status:"complete"});
+    assert.equal(db.prepare("SELECT sum(photos) AS n FROM upload_totals").get().n, 1);
+  }
+});
+
+test("uploads pass through photo and video bytes and preserve valid modification dates", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  applyGalleryMigrations(db);
+  const { env } = testEnvironment();
+  Object.assign(env, {
+    UPLOAD_FOLDER_ID:"folder", UPLOAD_REFRESH_TOKEN:"mock", GOOGLE_CLIENT_ID:"id", GOOGLE_CLIENT_SECRET:"secret",
+    DB:{prepare(sql) {
+      const stmt = db.prepare(sql);
+      return {bind: (...args) => ({first: () => stmt.get(...args), run: () => stmt.run(...args)})};
+    }}
+  });
+  const cookie = await sessionCookie("admin-one@gmail.com");
+  let metadata, transferred;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url.endsWith("/token")) return Response.json({access_token:"mock"});
+    if (options.method === "POST") {
+      metadata = JSON.parse(options.body);
+      return new Response(null, {headers:{location:"https://drive.example/session"}});
+    }
+    transferred = options.body;
+    return Response.json({id:"mock"});
+  });
+  const date = "2018-04-05T06:07:08.901Z";
+  for (const [name, mimeType, data] of [
+    ["original.jpg","image/jpeg",[255,216,255,225,0,8,69,120,105,102,0,0,255,217]],
+    ["original.mp4","video/mp4",[0,0,0,16,102,116,121,112,105,115,111,109,0,0,0,0]]
+  ]) {
+    const bytes = new Uint8Array(data);
+    for (const lastModified of [undefined, "invalid", Number.MAX_SAFE_INTEGER, Date.parse(date)]) {
+      const start = await call("/api/upload/start", {
+        method:"POST",cookie,body:{name,mimeType,sizeBytes:bytes.length,lastModified}
+      },env);
+      assert.equal(start.status,200);
+      assert.equal(metadata.name,name);
+      assert.equal(metadata.mimeType,mimeType);
+      assert.equal(metadata.modifiedTime,lastModified === Date.parse(date) ? date : undefined);
+      const {uploadId} = await start.json();
+      transferred = null;
+      const result = await worker.fetch(new Request("https://gallery.test/api/upload/chunk?offset=0&uploadId=" + uploadId, {
+        method:"PUT",headers:{cookie},body:bytes
+      }),env);
+      assert.equal(result.status,200);
+      assert.deepEqual(transferred,bytes);
+    }
+  }
+});
+
+test("upload notices group across days and each admin dismisses only their own snapshot", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  applyGalleryMigrations(db);
+  const { env } = testEnvironment();
+  env.DB = {prepare(sql) {
+    const stmt = db.prepare(sql);
+    const bind = (...args) => ({
+      first: () => stmt.get(...args),
+      all: () => ({results:stmt.all(...args)}),
+      run: () => stmt.run(...args)
+    });
+    return {bind,...bind()};
+  }};
+  const [one,two] = await Promise.all(ADMIN_EMAILS.split(",").map(email => sessionCookie(email)));
+  const uploader = "uploader@gmail.com";
+  db.prepare("INSERT INTO allowed_viewers(email,added_by) VALUES (?, 'admin')").run(uploader);
+  const upload = (id,email,type) => {
+    db.prepare("INSERT INTO upload_sessions(id,email,name,mime_type,size_bytes,status) VALUES (?,?,'secret',?,10,'uploading')").run(id,email,type);
+    db.prepare("UPDATE upload_sessions SET status='complete',updated_at=? WHERE id=?").run("2026-01-0"+id+"T01:00:00Z",id);
+  };
+  const list = async cookie => (await (await call("/api/admin/viewers",{cookie},env)).json()).uploadNotices;
+  const dismiss = (cookie,body) => call("/api/admin/upload-notices/dismiss",{cookie,method:"POST",body},env);
+  upload("1",uploader,"image/jpeg");
+  upload("2",uploader,"video/mp4");
+  const [snapshot] = await list(one);
+  assert.equal(snapshot.new_photos,1);
+  assert.equal(snapshot.new_videos,1);
+  assert.equal((await list(one)).length,1);
+  assert.equal((await dismiss(await sessionCookie(uploader),snapshot)).status,401);
+  upload("3",uploader,"image/jpeg");
+  assert.equal((await dismiss(one,snapshot)).status,200);
+  const [newer] = await list(one);
+  assert.equal(newer.new_photos,1);
+  assert.equal(newer.new_videos,0);
+  await dismiss(one,newer);
+  await dismiss(one,snapshot);
+  assert.deepEqual(await list(one),[]);
+  assert.equal((await list(two))[0].new_photos,2);
+  upload("4","another@gmail.com","video/mp4");
+  assert.equal((await list(one)).length,1);
+  assert.equal((await list(two)).length,2);
+});
+
+test("admin previews are separate and welcome emails require an enabled, new grant", async t => {
+  const { sendWelcomePreviews } = await import("../src/worker.js");
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  applyGalleryMigrations(db);
+  const { env } = testEnvironment();
+  Object.assign(env, {
+    GMAIL_REFRESH_TOKEN:"mock", GOOGLE_CLIENT_ID:"mock", GOOGLE_CLIENT_SECRET:"mock",
+    DB: {prepare(sql) {
+      const stmt = db.prepare(sql);
+      return {bind: (...params) => ({run: () => ({meta:stmt.run(...params)})})};
+    }}
+  });
+  const messages = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url.endsWith("/token")) return Response.json({access_token:"mock"});
+    messages.push(Buffer.from(JSON.parse(options.body).raw,"base64url").toString());
+    return Response.json({id:"mock"});
+  });
+  const cookie = await sessionCookie("admin-one@gmail.com");
+  const grant = (route,email) => call("/api/admin/" + route,{method:"POST",cookie,body:{email}},env);
+  assert.equal((await grant("viewers","quiet@gmail.com")).status,200);
+  assert.equal(messages.length,0);
+  await sendWelcomePreviews(env);
+  assert.equal(messages.length,2);
+  for (const [i,email] of ADMIN_EMAILS.split(",").entries()) {
+    assert.equal(messages[i].match(/^To: (.+)$/m)[1],email);
+    assert.match(messages[i],/Subject: \[Admin preview\]/);
+    assert.match(messages[i],/Menu and choose About Little Moments/);
+  }
+  env.WELCOME_EMAILS_ENABLED = "true";
+  for (const route of ["viewers","access-request"]) {
+    const email = route + "@gmail.com";
+    assert.equal((await grant(route,email)).status,200);
+    assert.equal((await grant(route,email)).status,200);
+    assert.equal(messages.at(-1).match(/^To: (.+)$/m)[1],email);
+    assert.ok(messages.at(-1).endsWith(messages[0].split("---\r\n\r\n")[1]));
+  }
+  assert.equal(messages.length,4);
 });
