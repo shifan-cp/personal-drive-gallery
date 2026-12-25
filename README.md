@@ -78,20 +78,20 @@ npx.cmd wrangler d1 create YOUR_DATABASE_NAME
 
 In `wrangler.jsonc`, set your Worker name, database name and returned database ID. Keep the D1 binding named `DB`. The active migration directory is `migrations/`.
 
-| Database state | Migration path |
-| --- | --- |
-| Empty | Start with `0013_gallery_baseline.sql` and apply subsequent migrations in order. |
-| Already migrated through 0012 | Apply the active migrations normally. The baseline skips existing objects and preserves historical data. |
-| Partially migrated through 0001–0011 | Back up the database. In a temporary copy of the Wrangler config at the project root, set `migrations_dir` to `archive/migrations-0001-0012`. Use that config with Wrangler’s `--config` option to list and apply only the outstanding historical migrations through 0012. Return to the regular config before applying the baseline. |
-
-The archive preserves the original SQL for upgrades. Fresh installations omit retired features such as albums, comments and activity history. Existing databases retain those tables. The baseline does not drop data or fill missing columns in partially upgraded tables.
-
-Apply **all** active migrations in filename order. Migration `0015_upload_notices.sql` replaces the historical email summary trigger with website notices and carries over queued upload counts. The two-hour schedule still controls Drive sync and personal email updates.
-
-Apply the active migrations locally.
+For a fresh installation, apply the migrations in filename order:
 
 ```powershell
 npx.cmd wrangler d1 migrations apply YOUR_DATABASE_NAME --local
+npx.cmd wrangler d1 migrations apply YOUR_DATABASE_NAME --remote
+```
+
+The first active migration creates the complete current baseline. Later migrations add or update behavior. The migration names use the project’s maintained numbering, so existing deployments should not renumber or recreate applied migrations.
+
+For an existing deployment, apply only outstanding migrations. Back up the database before changing schema:
+
+```powershell
+npx.cmd wrangler d1 migrations list YOUR_DATABASE_NAME --remote
+npx.cmd wrangler d1 migrations apply YOUR_DATABASE_NAME --remote
 ```
 
 ### 4. Add local settings
