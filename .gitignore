@@ -6,5 +6,12 @@ node_modules/
 *.key
 service-account*.json
 .wrangler/
+/wrangler.jsonc
+/wrangler.toml
+/wrangler.json
+*.sqlite
+*.sqlite3
+*.db
+*.bundle
 .DS_Store
 /public/player/

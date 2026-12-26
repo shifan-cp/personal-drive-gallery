@@ -180,7 +180,8 @@ async function grantViewerAccess(env, admin, email, ctx) {
   return json({ ok: true, email });
 }
 
-async function sendAccessRequestEmail(env, requesterEmail, targetEmail = requesterEmail) {
+async function sendAccessRequestEmail(env, request, requesterEmail, targetEmail = requesterEmail) {
+  const albumUrl = new URL("/", request.url).href;
   const recipients = [...parseAdminEmails(env.ADMIN_EMAILS)].join(", ");
   const subject = "Little Moments gallery access request";
   const text = targetEmail === requesterEmail
@@ -190,7 +191,7 @@ async function sendAccessRequestEmail(env, requesterEmail, targetEmail = request
         `Requester: ${requesterEmail}`,
         "",
         "Open the Manage Access panel in the gallery:",
-        "https://gallery.example.com/"
+        albumUrl
       ].join("\r\n")
     : [
         "An approved family album viewer is requesting authorization for another Gmail account.",
@@ -199,7 +200,7 @@ async function sendAccessRequestEmail(env, requesterEmail, targetEmail = request
         `Requested by: ${requesterEmail}`,
         "",
         "Open the Manage Access panel in the gallery:",
-        "https://gallery.example.com/"
+        albumUrl
       ].join("\r\n");
   return sendGalleryEmail(env, recipients, subject, text);
 }
@@ -1338,7 +1339,7 @@ export default {
           console.error("Could not store access request", error);
           return json({ error: "Could not save your request. Please try again." }, 503);
         }
-        try { await sendAccessRequestEmail(env, email); }
+        try { await sendAccessRequestEmail(env, request, email); }
         catch (error) { console.error("Could not send access-request email", error); }
         return json({ ok: true, email });
       }
@@ -1365,7 +1366,7 @@ export default {
           console.error("Could not store viewer authorization request; applying migration 0008 may be required", error);
           return json({ error: "Access-request storage is not initialized" }, 503);
         }
-        try { await sendAccessRequestEmail(env, user.email, email); }
+        try { await sendAccessRequestEmail(env, request, user.email, email); }
         catch (error) { console.error("Could not send viewer authorization request email", error); }
         return json({ ok: true, email, requestedBy: user.email });
       }

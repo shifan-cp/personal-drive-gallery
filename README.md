@@ -1,8 +1,8 @@
 # Little Moments
 
-[Open the family album](https://gallery.example.com/)
+Little Moments is a self-hosted family gallery built with Google Drive, Cloudflare Workers and D1. Approved Gmail accounts can contribute to a shared album, keep personal favorites and save selected originals for offline viewing in the installed app.
 
-Little Moments is a private photo and video gallery for approved Gmail accounts. Family members share one Google Drive collection, keep personal favorites and choose which originals to save on a trusted device. The same web app runs in a browser and as an installed progressive web app (PWA).
+This repository contains the application code and a configuration template. To join an existing album, ask its administrator for the private address. To host your own, start with [local setup](#local-setup).
 
 [Use the gallery](#use-the-gallery) · [Offline files](#offline-files-and-device-storage) · [Local setup](#local-setup) · [Testing](#testing) · [Deployment](#deployment) · [Operations](#operations)
 
@@ -42,7 +42,7 @@ A shortcut that opens a regular browser tab may lack offline controls. Little Mo
 1. Open the installed app while connected. Tap the **cloud with a down arrow** at the top left of a photo or video thumbnail, or open the item and select **Offline**. The separate download button at the top right saves a regular file outside the app.
 2. Wait for the cloud to turn green and show a check mark before closing the app or disconnecting. You can browse other items while the save finishes.
 3. Open **Menu → Saved offline** to review saved items. Starting the app without a connection shows only this collection.
-4. Tap the checked cloud or choose **Remove offline** in the viewer to delete a local copy. Other open windows sharing that storage refresh their saved collection. The Drive original stays in place.
+4. Tap the checked cloud or choose **Remove offline** in the viewer to delete a local copy. Saves and removals update other open windows sharing the same browser storage. Removing the item being viewed closes it. Other items can stay open. The Drive original stays in place.
 
 When the connection returns, the app checks the account. If access is still valid, the current viewer stays open until you close it. Sign-out, a confirmed unauthenticated session or a change of account clears saved files. A saved original is a snapshot. Remove it and save again to pick up changes.
 
@@ -64,7 +64,7 @@ npm.cmd ci
 
 ### Connect Google services
 
-1. Configure a Google OAuth web client. Register the exact callback for each origin, including the port. The Worker redirects local sign-in from `127.0.0.1` to `localhost`. With the default development port, use `http://localhost:8787/auth/callback`. The current production callback is `https://gallery.example.com/auth/callback`.
+1. Configure a Google OAuth web client. Register the exact callback for each origin, including the port. The Worker redirects local sign-in from `127.0.0.1` to `localhost`. With the default development port, use `http://localhost:8787/auth/callback`. For a deployment at `https://gallery.example.com`, register `https://gallery.example.com/auth/callback`.
 2. Enable the Drive API and share the gallery root with the read-only service account. The Worker scans nested folders. Gallery sign-in requests only `openid email profile`.
 3. For uploads, provide an owner-authorized refresh token for the configured OAuth client with permission to create files in the target folder. Choose the gallery root or a readable subfolder so uploaded files appear in the timeline.
 4. For approval emails, enable the Gmail API and configure one sender option below. Access requests still appear in **Manage access** without a sender.
@@ -73,7 +73,17 @@ Local D1 isolates database records. Google operations still use the configured a
 
 ### Configure bindings and secrets
 
-[wrangler.jsonc](wrangler.jsonc) binds `DB` to D1 and `ASSETS` to [public/](public/). It also defines the Worker name, scheduled jobs and logging. For a separate deployment, change the Worker name and D1 database name and ID. Update both album links in `sendAccessRequestEmail` in [src/worker.js](src/worker.js) and register the new OAuth callback.
+For a new checkout, copy [wrangler.example.jsonc](wrangler.example.jsonc) to the ignored local file `wrangler.jsonc`. Keep an existing local configuration if you already have one.
+
+```powershell
+if (-not (Test-Path ./wrangler.jsonc)) {
+  Copy-Item ./wrangler.example.jsonc ./wrangler.jsonc
+}
+```
+
+Choose a Worker `name` and a D1 `database_name` for your deployment. Use `npx.cmd wrangler d1 list` to find an existing database or `npx.cmd wrangler d1 create family-album-db` to create the example database in your Cloudflare account. Replace `YOUR_D1_DATABASE_ID` in the local file. Keep the binding names `DB` and `ASSETS`. The Worker builds approval email links from the origin serving the request.
+
+Keep deployment addresses, database identifiers, personal email addresses, Drive links and private media out of public commits. The [public/](public/) directory is served directly. Store family media in the configured Drive folder. Before pushing, review `git diff --cached` and check that `git check-ignore wrangler.jsonc .dev.vars` lists both private files.
 
 Create an ignored `.dev.vars` file in the repository root. Replace the empty values privately. Omit optional settings for features you do not use.
 
@@ -149,7 +159,7 @@ The [browser test](test-support/offline-smoke.cjs) starts a loopback server with
 
 ## Deployment
 
-1. Confirm the Worker name, D1 binding and target account in [wrangler.jsonc](wrangler.jsonc). Review pending remote migrations before applying them.
+1. Check the Worker name and D1 binding in your local `wrangler.jsonc`. Verify the target account with `npx.cmd wrangler whoami` and review pending remote migrations.
 2. Configure production secrets with Wrangler. Repeat the secret command for each required setting. Keep `.dev.vars`, private keys, tokens and database exports out of source control.
 3. Run the tests, apply pending migrations and deploy the Worker and public assets together.
 
@@ -212,6 +222,7 @@ Online playback streams originals with byte-range support. If a photo cannot be 
 
 | Path | Responsibility |
 | --- | --- |
+| [wrangler.example.jsonc](wrangler.example.jsonc) | Template for asset and database bindings, logging and schedules |
 | [src/worker.js](src/worker.js) | OAuth, sessions, access requests, Drive integration, uploads, media streaming, analytics and schedules |
 | [src/google-auth.js](src/google-auth.js) | Gmail identity and ID token checks |
 | [src/gallery-pages.js](src/gallery-pages.js) | D1 cursor pagination, filters and totals |
