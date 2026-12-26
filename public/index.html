@@ -6,11 +6,24 @@
     <meta name="theme-color" content="#f7f4ee" />
     <meta name="description" content="A private family photo and video timeline." />
     <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/favicon.ico" sizes="32x32 96x96" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/icon-32.png" />
+    <link rel="icon" type="image/png" sizes="96x96" href="/icon-96.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+    <link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <title>Little Moments | Family Album</title>
-    <link rel="stylesheet" href="/styles.css?v=20261225" />
+    <link rel="stylesheet" href="/styles.css?v=20261226-23" />
   </head>
   <body>
     <div id="app"></div>
-    <script type="module" src="/app.js?v=20261225"></script>
+    <dialog id="install-help" aria-labelledby="install-title">
+      <img src="/icon-192.png" width="60" height="60" alt="" />
+      <h2 id="install-title">Install Little Moments</h2>
+      <p></p>
+      <form method="dialog"><button class="btn" autofocus>Close</button></form>
+    </dialog>
+    <script type="module" src="/install.js"></script>
+    <script type="module" src="/app.js?v=20261226-24"></script>
   </body>
 </html>

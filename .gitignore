@@ -7,3 +7,4 @@ node_modules/
 service-account*.json
 .wrangler/
 .DS_Store
+/public/player/

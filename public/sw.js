@@ -1,55 +1,48 @@
-const CACHE_NAME = "little-moments-v5";
-const SHELL_URLS = ["/", "/styles.css", "/app.js", "/timeline-dates.js", "/manifest.webmanifest"];
+const CACHE_NAME = "little-moments-v24";
+const SHELL_URLS = ["/", "/styles.css", "/app.js", "/timeline-dates.js", "/upload-validation.js", "/manifest.webmanifest",
+  "/install.js", "/thumbnails.js", "/offline.js", "/favicon.ico", "/apple-touch-icon.png", "/icon-32.png", "/icon-96.png", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", event => {
-  event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(SHELL_URLS)));
-  self.skipWaiting();
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    await cache.addAll(SHELL_URLS);
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener("activate", event => {
-  event.waitUntil(
-    caches.keys().then(keys =>
-      Promise.all(keys.filter(key => key !== CACHE_NAME).map(key => caches.delete(key)))
-    )
-  );
-  self.clients.claim();
+  event.waitUntil((async () => {
+    const names = await caches.keys();
+    await Promise.all(names.filter(name => name.startsWith("little-moments-") && name !== CACHE_NAME)
+      .map(name => caches.delete(name)));
+    await self.clients.claim();
+  })());
 });
 
 self.addEventListener("fetch", event => {
   if (event.request.method !== "GET") return;
-  const pathname = new URL(event.request.url).pathname;
-  // Media and thumbnails must always pass through the authenticated Worker.
-  // Never cache authorization-sensitive responses in CacheStorage.
-  if (pathname.startsWith("/api/thumbnail/")) {
+  const { origin, pathname, search } = new URL(event.request.url);
+  if (origin !== self.location.origin) return;
+  // Never cache authorization-sensitive responses. Preserve authenticated byte ranges.
+  if (pathname.startsWith("/api/thumbnail/") || pathname.startsWith("/api/media/")) {
     event.respondWith(fetch(event.request));
     return;
   }
-  if (pathname.startsWith("/api/media/")) {
-    event.respondWith(fetch(event.request));
-    return;
-  }
-  if (pathname.startsWith("/api/")) return;
-  if (["/app.js", "/styles.css", "/timeline-dates.js", "/index.html", "/manifest.webmanifest"].includes(pathname) || pathname === "/") {
-    event.respondWith(
-      fetch(event.request).then(response => {
-        if (response.ok) {
-          const copy = response.clone();
-          caches.open(CACHE_NAME).then(cache => cache.put(event.request, copy));
-        }
-        return response;
-      }).catch(() => caches.match(event.request))
-    );
-    return;
-  }
-  event.respondWith(
-    caches.match(event.request).then(cached =>
-      cached || fetch(event.request).then(response => {
-        if (response.ok && response.type === "basic") {
-          const copy = response.clone();
-          caches.open(CACHE_NAME).then(cache => cache.put(event.request, copy));
-        }
-        return response;
-      })
-    )
-  );
+  // Only static application files are eligible. OAuth callbacks and login
+  // redirects may carry account details in the URL even after a successful GET.
+  const shell = SHELL_URLS.includes(pathname) || pathname === "/index.html" || pathname === "/play-movie.js";
+  if (!shell) return;
+  if (search && !(/^\?v=[\w.-]+$/.test(search) && /\.(js|css)$/.test(pathname))) return;
+  const key = pathname === "/index.html" ? "/" : pathname;
+  const network = fetch(event.request);
+  event.waitUntil(network.then(async result => {
+    if (result.status !== 200 || result.redirected || result.headers.get("cache-control")?.includes("no-store")) return;
+    const copy = result.clone();
+    await (await caches.open(CACHE_NAME)).put(key, copy);
+  }).catch(() => {}));
+  event.respondWith(network.catch(async error => {
+    const cached = await (await caches.open(CACHE_NAME)).match(key);
+    if (cached) return cached;
+    throw error;
+  }));
 });

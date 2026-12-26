@@ -127,6 +127,7 @@ test("disables the old password route and protects gallery and media endpoints",
   assert.equal((await call("/api/login", { method: "POST", body: {} }, env)).status, 404);
   assert.equal((await call("/api/photos", {}, env)).status, 401);
   assert.equal((await call("/api/media/file-id", {}, env)).status, 401);
+  assert.equal((await call("/api/media/file-id", { method: "HEAD" }, env)).status, 401);
   assert.equal((await call("/api/thumbnail/file-id", {}, env)).status, 401);
   assert.equal((await call("/api/admin/viewers", {}, env)).status, 401);
 });
@@ -357,6 +358,8 @@ test("upload responses keep Drive links, IDs and provider errors server-side", a
       return new Response(null, {headers:{location:link + "/session"}});
     }
     if (mode === "chunk-error") return new Response(link, {status:403});
+    if (mode === "partial") return new Response(null, {status:308,headers:{range:"bytes=0-1"}});
+    if (mode === "missing-id") return Response.json({});
     if (mode === "throw") throw new Error(link);
     return Response.json({ id:"private-file", parents:["private-folder"], webViewLink:link });
   });
@@ -366,7 +369,7 @@ test("upload responses keep Drive links, IDs and provider errors server-side", a
   const failed = await start();
   assert.equal(failed.status,502);
   assert.doesNotMatch(await failed.text(), /private-folder/);
-  for (mode of ["chunk-error","throw","success"]) {
+  for (mode of ["chunk-error","throw","missing-id","success"]) {
     const started = await (await start()).json();
     assert.deepEqual(Object.keys(started).sort(), ["ok","uploadId"]);
     const query = "?uploadId=" + started.uploadId;
@@ -383,6 +386,20 @@ test("upload responses keep Drive links, IDs and provider errors server-side", a
     assert.deepEqual(await status.json(), {size_bytes:1, uploaded_bytes:1, status:"complete"});
     assert.equal(db.prepare("SELECT sum(photos) AS n FROM upload_totals").get().n, 1);
   }
+  const started = await call("/api/upload/start", {
+    method:"POST", cookie, body:{name:"another.jpg",mimeType:"image/jpeg",sizeBytes:6}
+  }, env);
+  const {uploadId} = await started.json();
+  const chunk = (offset, size) => worker.fetch(new Request(
+    "https://gallery.test/api/upload/chunk?uploadId=" + uploadId + "&offset=" + offset,
+    {method:"PUT",headers:{cookie},body:new Uint8Array(size)}
+  ), env);
+  mode = "partial";
+  assert.deepEqual(await (await chunk(0,4)).json(), {ok:true, uploadedBytes:2, complete:false});
+  assert.equal((await chunk(4,2)).status,409);
+  mode = "success";
+  assert.deepEqual(await (await chunk(2,4)).json(), {ok:true, uploadedBytes:6, complete:true});
+  assert.equal(db.prepare("SELECT resumable_uri FROM upload_sessions WHERE id=?").get(uploadId).resumable_uri, null);
 });
 
 test("uploads pass through photo and video bytes and preserve valid modification dates", async t => {
@@ -477,4 +494,40 @@ test("upload notices group across days and each admin dismisses only their own s
   upload("4","another@gmail.com","video/mp4");
   assert.equal((await list(one)).length,1);
   assert.equal((await list(two)).length,2);
+});
+
+test("visit time survives retries, delayed pulses, and page close without double counting", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  applyGalleryMigrations(db);
+  const { env } = testEnvironment();
+  env.DB = {
+    prepare(sql) {
+      const statement = db.prepare(sql);
+      return { bind: (...args) => {
+        const params = Object.fromEntries(args.map((value, i) => ["?" + (i + 1), value]));
+        return {
+          first: () => statement.get(params),
+          run: () => ({ meta: statement.run(params) })
+        };
+      }};
+    },
+    batch: statements => statements.map(s => s.run())
+  };
+  const cookie = await sessionCookie("admin-one@gmail.com");
+  const other = await sessionCookie("admin-two@gmail.com");
+  const visit = (action, body, who = cookie) => call("/api/analytics/" + action, { method:"POST", cookie:who, body }, env);
+  const { sessionId } = await (await visit("start", {})).json();
+  db.prepare("UPDATE website_visit_sessions SET start_at = datetime('now','-120 seconds')").run();
+  for (const elapsed of [10, 10, 8, 31]) assert.equal((await visit("pulse", {sessionId, elapsed})).status, 200);
+  assert.equal((await visit("pulse", {sessionId, elapsed:50}, other)).status, 404);
+  assert.equal((await visit("pulse", {sessionId, elapsed:-1})).status, 400);
+  assert.equal((await visit("pulse", {sessionId, seconds:2})).status, 200);
+  assert.equal(db.prepare("SELECT duration_seconds FROM website_visit_sessions").get().duration_seconds, 33);
+  assert.equal((await visit("end", {sessionId, elapsed:35})).status, 200);
+  assert.equal((await visit("end", {sessionId, elapsed:36})).status, 200);
+  assert.equal((await visit("pulse", {sessionId, elapsed:45})).status, 404);
+  assert.equal(db.prepare("SELECT total_seconds FROM website_visit_totals").get().total_seconds, 35);
+  assert.equal(db.prepare("SELECT duration_seconds FROM website_visit_sessions").get().duration_seconds, 35);
 });

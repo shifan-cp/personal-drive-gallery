@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { captureDate, contentDispositionFilename } from "../src/worker.js";
-import { parseExifCaptureDate, parseMediaDate, parseVideoCreationDate } from "../src/media-dates.js";
+import { cameraFilenameCaptureDate, parseExifCaptureDate, parseMediaDate, parseVideoCreationDate } from "../src/media-dates.js";
 
 test("uses a valid Drive capture date before the creation date", () => {
   assert.equal(
@@ -45,6 +45,7 @@ test("formats safe attachment filenames for media downloads", () => {
 
 test("interprets an EXIF local capture time as India Standard Time", () => {
   assert.equal(parseMediaDate("2026:08:31 00:15:00"), "2026-08-30T18:45:00.000Z");
+  assert.equal(parseMediaDate("2026:08:31 00:15:00", "+05:75"), "2026-08-30T18:45:00.000Z");
 });
 
 test("uses EXIF offset metadata when it is present", () => {
@@ -52,6 +53,22 @@ test("uses EXIF offset metadata when it is present", () => {
     DateTimeOriginal: "2026:08:31 10:00:00",
     OffsetTimeOriginal: "+05:30"
   }), "2026-08-31T04:30:00.000Z");
+});
+
+test("uses common phone and Google Photos filename timestamps", () => {
+  assert.equal(
+    cameraFilenameCaptureDate("IMG_20260831_100000.jpg"),
+    "2026-08-31T04:30:00.000Z"
+  );
+  assert.equal(
+    cameraFilenameCaptureDate("PXL_20260831_100000123_HDR.jpg"),
+    "2026-08-31T04:30:00.123Z"
+  );
+  assert.equal(
+    cameraFilenameCaptureDate("Screenshot_20260831-100000.png"),
+    "2026-08-31T04:30:00.000Z"
+  );
+  assert.equal(cameraFilenameCaptureDate("IMG_20260231_100000.jpg"), null);
 });
 
 test("uses the embedded video creation date and ignores the MP4 zero date", () => {

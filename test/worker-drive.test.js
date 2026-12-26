@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getMediaFileInGallery, isSafeMediaMimeType, mediaMetadataNeedsWrite } from "../src/worker.js";
+import { listGalleryFiles, getMediaFileInGallery, isSafeMediaMimeType, mediaMetadataNeedsWrite } from "../src/worker.js";
 import { readFileSync } from "node:fs";
 
 function mockDriveFiles(context, files) {
@@ -124,11 +124,18 @@ test("does not rewrite unchanged media metadata", () => {
   ), true);
 });
 
-test("every media card exposes preview and download actions", () => {
+test("only video cards offer Preview, while both media types open and download", () => {
   const source = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
-  assert.match(source, /<button class="hover-preview-button"/);
-  assert.match(source, /<a class="card-download"/);
-  assert.doesNotMatch(source, /\$\{isVideo \? `<button class="hover-preview-button"/);
+  const visual = source.slice(source.indexOf('const isVideo = p.mimeType.startsWith("video/")'),
+    source.indexOf('<button class="photo-details"'));
+  const render = new Function("p", "escapeHtml", "mediaUrl", "index", "prioritize", visual + "`;");
+  for (const mimeType of ["image/jpeg", "image/heic", "video/mp4", "video/quicktime"]) {
+    const card = render({ id: "sample", name: "sample", mimeType }, String, () => "/media", 0, true);
+    assert.equal(card.includes("hover-preview-button"), mimeType.startsWith("video/"));
+    assert.equal(card.includes("hover-player-popup"), mimeType.startsWith("video/"));
+    assert.match(card, /<button class="photo" data-index="0" aria-label="Open sample"/);
+    assert.match(card, /<a class="card-download"/);
+  }
 });
 
 test("preview controls are hidden on touch screens and tablets", () => {
@@ -143,8 +150,9 @@ test("media playback uses original sources without a quality selector", () => {
   const workerSource = readFileSync(new URL("../src/worker.js", import.meta.url), "utf8");
   assert.doesNotMatch(appSource, /video-quality|qualityOptions|#video-quality|1080px|1080p/);
   assert.match(appSource, /<video src="\$\{original\}"/);
-  assert.match(appSource, /preload="auto"/);
-  assert.match(appSource, /preload = "auto"/);
+  assert.match(appSource, /<img src="\$\{original\}"/);
+  assert.doesNotMatch(appSource, /preparedVideos|compatiblePreview|preload\s*=\s*"auto"/);
+  assert.match(workerSource, /private, no-store/);
   assert.match(workerSource, /responseContentType = isSafeMediaMimeType\(normalizedUpstreamType\)/);
   assert.match(workerSource, /"content-type": responseContentType/);
   assert.match(workerSource, /headers\.set\("accept-ranges", "bytes"\)/);
@@ -183,4 +191,121 @@ test("repeated media requests reuse short-lived Drive metadata and recheck the g
   now += 300001;
   files.clip.trashed = true;
   assert.equal(await getMediaFileInGallery("media-token", "root", "clip"), null);
+});
+
+test("refresh prepares nested video lookups and drops removed files", async t => {
+  const folder = { id: "child", parents: ["root"], mimeType: "application/vnd.google-apps.folder" };
+  const video = { id: "movie", parents: ["child"], mimeType: "video/mp4", size: "8400" };
+  const pages = [[folder], [video], []];
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async input => {
+    calls++;
+    const url = new URL(input);
+    if (!url.pathname.endsWith("/files")) return new Response(null, { status: 404 });
+    assert.match(url.searchParams.get("fields"), /parents/);
+    return Response.json({ files: pages.shift() });
+  });
+  const env = { DRIVE_FOLDER_ID: "root" };
+  await listGalleryFiles(env, "refresh-token");
+  assert.deepEqual(await getMediaFileInGallery("refresh-token", "root", "movie"), video);
+  assert.equal(calls, 2);
+  assert.equal(await getMediaFileInGallery("refresh-token", "unrelated", "movie"), null);
+  await listGalleryFiles(env, "refresh-token");
+  assert.equal(await getMediaFileInGallery("refresh-token", "root", "movie"), null);
+  assert.equal(calls, 5);
+});
+
+test("large previews resize the Drive link without changing its token", async () => {
+  const { largePreviewLink } = await import("../src/worker.js");
+  const base = "https://lh3.googleusercontent.com/drive-storage/abc";
+  for (const suffix of ["=s220", "=w220-h160", ""]) {
+    assert.equal(largePreviewLink(base + suffix, true), base + "=s0");
+    assert.equal(largePreviewLink(base + suffix + "?key=abc"), base + "=s2560?key=abc");
+  }
+});
+
+test("failed HEIC originals try a large preview before the grid image and leave video playback alone", () => {
+  const source = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+  const watch = new Function(source.slice(source.indexOf("function mediaUrl("), source.indexOf("function dateFilterMarkup(")) +
+    source.slice(source.indexOf("function watchOriginal("), source.indexOf("function viewerMedia(")) + "return watchOriginal;")();
+  const item = { id: "photo", name: "IMG_9512.HEIC", modifiedTime: "123" };
+  const frame = { classList: new Set() };
+  const image = Object.assign(new EventTarget(), { tagName: "IMG", classList: new Set(), src: "/api/media/photo" });
+  const stop = watch(frame, image, item);
+  assert.equal(image.src, "/api/media/photo");
+  image.dispatchEvent(new Event("error"));
+  assert.equal(image.src, "/api/thumbnail/photo?v=123&preview=full");
+  image.dispatchEvent(new Event("error"));
+  assert.equal(image.src, "/api/thumbnail/photo?v=123");
+  assert.equal(frame.classList.size, 0);
+  image.dispatchEvent(new Event("error"));
+  assert.ok(frame.classList.has("media-unavailable"));
+  stop();
+  const video = Object.assign(new EventTarget(), { tagName: "VIDEO", error: true });
+  watch(frame, video, item)();
+  assert.equal(video.src, undefined);
+  let fallbackCalls = 0;
+  const movie = Object.assign(new EventTarget(), { tagName: "VIDEO", videoWidth: 0 });
+  const stopMovie = watch(frame, movie, { name: "clip.MOV" }, () => fallbackCalls++);
+  movie.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(fallbackCalls, 1);
+  stopMovie();
+  movie.dispatchEvent(new Event("error"));
+  assert.equal(fallbackCalls, 1);
+});
+
+test("a blocked start offers a fresh play gesture and closes cleanly", async () => {
+  const source = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+  const startVideo = new Function("document",
+    source.slice(source.indexOf("function startVideo("), source.indexOf("function showGalleryToast(")) +
+    "return startVideo;")({ createElement: () => new EventTarget() });
+  let button;
+  const frame = { appendChild: el => { button = el; } };
+  const controller = new AbortController();
+  const video = new EventTarget();
+  let attempts = 0;
+  video.paused = true;
+  video.play = async () => {
+    attempts++;
+    if (attempts === 1) throw new DOMException("Blocked", "NotAllowedError");
+    video.paused = false;
+    video.dispatchEvent(new Event("playing"));
+  };
+  startVideo(frame, video, controller.signal, () => assert.fail("No codec fallback for autoplay restrictions"));
+  assert.equal(attempts, 1, "start in the original tap");
+  await Promise.resolve();
+  assert.equal(button.hidden, false);
+  button.dispatchEvent(new Event("click"));
+  assert.equal(attempts, 2);
+  assert.equal(button.hidden, true);
+  controller.abort();
+  button.dispatchEvent(new Event("click"));
+  assert.equal(attempts, 2);
+});
+
+test("sync restores unchanged media and keeps the last complete gallery after a partial scan", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { applyGalleryMigrations, localD1 } = await import("../test-support/gallery-db.js");
+  const { syncMediaMetadata } = await import("../src/worker.js");
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  applyGalleryMigrations(db);
+  const env = { DRIVE_FOLDER_ID: "root", DB: localD1(db) };
+  const photo = { id:"image", name:"image.jpg", mimeType:"image/jpeg", parents:["root"], size:"150" };
+  let page = { files: [photo] };
+  t.mock.method(globalThis, "fetch", async () => Response.json(page));
+  const sync = () => syncMediaMetadata(env, "sync-test");
+  const active = () => db.prepare("SELECT count(*) AS n FROM media_metadata WHERE deleted_at IS NULL").get().n;
+  await sync();
+  assert.equal(active(), 1);
+  page = { files: [] };
+  await sync();
+  assert.equal(active(), 0);
+  page = { files: [photo] };
+  await sync();
+  assert.equal(active(), 1);
+  for (page of [{ files: [], incompleteSearch: true }, {}]) {
+    await assert.rejects(sync, /Incomplete Drive/);
+    assert.equal(active(), 1);
+  }
 });

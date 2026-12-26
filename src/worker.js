@@ -1,5 +1,8 @@
+import { readGalleryPage } from "./gallery-pages.js";
+import { whatsappFilenameCaptureDate } from "../public/timeline-dates.js";
 import { validateUploadBatch } from "../public/upload-validation.js";
 import {
+  cameraFilenameCaptureDate,
   parseDriveDate,
   readImageCaptureDate,
   readVideoCaptureDate
@@ -127,7 +130,7 @@ async function getOwnerDriveAccessToken(env) {
   }
   throw new Error("Owner-authorized Google Drive upload credentials are not configured");
 }
-async function getDriveAccessToken(env) {
+export async function getDriveAccessToken(env) {
   if (cachedDriveToken && Date.now() < cachedDriveTokenExpiresAt - 60_000) return cachedDriveToken;
   let service;
   try { service = parseServiceAccountJson(env.SERVICE_ACCOUNT_JSON); }
@@ -294,7 +297,7 @@ async function driveListPage(token, query, pageToken) {
   const params = new URLSearchParams({
     q: query,
     pageSize: "1000",
-    fields: "nextPageToken,files(id,name,mimeType,createdTime,modifiedTime,size,thumbnailLink,imageMediaMetadata(time,width,height),videoMediaMetadata(durationMillis,width,height))"
+    fields: "nextPageToken,incompleteSearch,files(id,name,mimeType,parents,trashed,createdTime,modifiedTime,size,thumbnailLink,imageMediaMetadata(time,width,height),videoMediaMetadata(durationMillis,width,height))"
   });
   if (pageToken) params.set("pageToken", pageToken);
   const response = await fetch(`https://www.googleapis.com/drive/v3/files?${params}`, {
@@ -305,10 +308,15 @@ async function driveListPage(token, query, pageToken) {
 }
 // Reuse only completed metadata lookups within one Worker isolate. Never cache media or user sessions.
 const recentDriveMetadata = new Map();
+function rememberDriveFile(token, file) {
+  recentDriveMetadata.delete(file.id);
+  if (recentDriveMetadata.size >= 2048) recentDriveMetadata.delete(recentDriveMetadata.keys().next().value);
+  recentDriveMetadata.set(file.id, { token, file, until: Date.now() + 300000 });
+}
 async function driveFileMetadata(token, fileId) {
   const cached = recentDriveMetadata.get(fileId);
   if (cached && cached.token === token && cached.until > Date.now()) return cached.file;
-  const params = new URLSearchParams({ fields: "id,name,mimeType,parents,trashed,thumbnailLink" });
+  const params = new URLSearchParams({ fields: "id,name,mimeType,parents,trashed,size,modifiedTime,thumbnailLink" });
   const response = await fetch(
     `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?${params}`,
     { headers: { authorization: `Bearer ${token}` } }
@@ -317,8 +325,7 @@ async function driveFileMetadata(token, fileId) {
   if (!response.ok) throw new Error(`Drive metadata lookup failed (${response.status})`);
   const file = await response.json();
   if (file.id === fileId && !file.trashed) {
-    if (recentDriveMetadata.size >= 256) recentDriveMetadata.delete(recentDriveMetadata.keys().next().value);
-    recentDriveMetadata.set(fileId, { token, file, until: Date.now() + 300000 });
+    rememberDriveFile(token, file);
   }
   return file;
 }
@@ -351,46 +358,78 @@ export async function getMediaFileInGallery(token, folderId, fileId) {
   }
   return null;
 }
-async function listGalleryFiles(env, token) {
+async function* galleryPages(env, token) {
   const folderId = env.DRIVE_FOLDER_ID;
   if (!folderId) throw new Error("DRIVE_FOLDER_ID is not configured");
   const queue = [folderId];
   const seenFolders = new Set();
-  const output = [];
-  while (queue.length && seenFolders.size < 500) {
-    const folder = queue.shift();
-    if (seenFolders.has(folder)) continue;
-    seenFolders.add(folder);
+  const recent = [];
+  const foldersForCache = [];
+  while (queue.length) {
+    const folders = [];
+    while (queue.length && folders.length < 20) {
+      const folder = queue.shift();
+      if (seenFolders.has(folder)) continue;
+      seenFolders.add(folder);
+      folders.push(folder);
+    }
+    if (!folders.length) continue;
+    const parents = folders.map(folder => `'${folder.replaceAll("'", "\\'")}' in parents`).join(" or ");
     let pageToken;
     do {
-      const data = await driveListPage(token, `'${folder.replaceAll("'", "\\'")}' in parents and trashed = false`, pageToken);
-      for (const file of (data.files || [])) {
-        if (file.mimeType === "application/vnd.google-apps.folder") queue.push(file.id);
-        else if (isSafeMediaMimeType(file.mimeType)) output.push(file);
+      const data = await driveListPage(token, `(${parents}) and trashed = false`, pageToken);
+      if (data.incompleteSearch || !Array.isArray(data.files)) {
+        throw new Error("Incomplete Drive listing; keeping existing gallery metadata");
       }
+      for (const file of data.files) {
+        if (file.mimeType === "application/vnd.google-apps.folder") {
+          queue.push(file.id);
+          if (foldersForCache.length < 512) foldersForCache.push(file);
+        }
+      }
+      const media = data.files.filter(file => isSafeMediaMimeType(file.mimeType));
+      // Bound the metadata cache independently of the library size.
+      recent.push(...media);
+      if (recent.length > 2048) recent.splice(0, recent.length - 2048);
+      yield media;
       pageToken = data.nextPageToken;
     } while (pageToken);
   }
+  // Publish completed metadata only when Drive has returned the whole listing.
+  recentDriveMetadata.clear();
+  for (const file of recent) rememberDriveFile(token, file);
+  for (const folder of foldersForCache) rememberDriveFile(token, folder);
+}
+
+export async function listGalleryFiles(env, token) {
+  const output = [];
+  for await (const page of galleryPages(env, token)) output.push(...page);
   return output;
 }
-export function captureDate(file) {
-  return parseDriveDate(file.imageMediaMetadata?.time) || parseDriveDate(file.createdTime);
-}
-function publicFile(file) {
+function mediaDates(file) {
   const driveCaptureDate = parseDriveDate(file.imageMediaMetadata?.time);
   const driveCreatedDate = parseDriveDate(file.createdTime);
-  const needsEmbeddedDate = file.mimeType.startsWith("video/") || !driveCaptureDate;
-  const capturedAt = driveCaptureDate || driveCreatedDate;
+  const cameraDate = cameraFilenameCaptureDate(file.name);
+  const filenameDate = whatsappFilenameCaptureDate(file.name);
+  return {
+    capturedAt: driveCaptureDate || cameraDate || filenameDate || driveCreatedDate,
+    driveCreatedAt: driveCreatedDate,
+    needsEmbeddedDate: file.mimeType?.startsWith("video/") || !driveCaptureDate,
+    captureDateSource: driveCaptureDate ? "drive-capture" : cameraDate ? "camera-filename"
+      : filenameDate ? "filename" : driveCreatedDate ? "drive-created" : "unknown"
+  };
+}
+export function captureDate(file) {
+  return mediaDates(file).capturedAt;
+}
+function publicFile(file) {
   return {
     id: file.id,
     name: file.name,
     mimeType: file.mimeType,
-    capturedAt,
-    driveCreatedAt: driveCreatedDate,
+    ...mediaDates(file),
     modifiedTime: file.modifiedTime || "",
     sizeBytes: file.size || null,
-    needsEmbeddedDate,
-    captureDateSource: driveCaptureDate ? "drive-capture" : driveCreatedDate ? "drive-created" : "unknown",
     width: file.imageMediaMetadata?.width || file.videoMediaMetadata?.width || null,
     height: file.imageMediaMetadata?.height || file.videoMediaMetadata?.height || null,
     durationMillis: file.videoMediaMetadata?.durationMillis || null
@@ -399,6 +438,7 @@ function publicFile(file) {
 function publicCachedFile(row) {
   return {
     id: row.file_id,
+    favorite: Boolean(row.favorite),
     name: row.name,
     mimeType: row.mime_type,
     capturedAt: row.captured_at || null,
@@ -437,8 +477,8 @@ async function mediaIdentityKey(item) {
     name: item.name || "",
     mimeType: item.mimeType || item.mime_type || "",
     sizeBytes: item.sizeBytes ?? item.size_bytes ?? null,
-    width: item.width ?? item.width ?? null,
-    height: item.height ?? item.height ?? null,
+    width: item.width ?? null,
+    height: item.height ?? null,
     durationMillis: item.durationMillis ?? item.duration_millis ?? null
   };
   const digest = await crypto.subtle.digest(
@@ -448,134 +488,159 @@ async function mediaIdentityKey(item) {
   return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function syncMediaMetadata(env, token) {
+export async function syncMediaMetadata(env, token) {
   if (!env.DB) throw new Error("D1 binding DB is not configured");
-  const files = await listGalleryFiles(env, token);
-  const presentIds = new Set(files.map(file => file.id));
+  // Keep only the IDs across Drive pages. Defer removals until every page succeeded.
+  // Compare against synced_at using the same clock as the metadata writes.
+  const { started } = await env.DB.prepare("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now') AS started").first();
+  const presentIds = new Set();
+  let chunk = [];
+  for await (const page of galleryPages(env, token)) {
+    for (const file of page) {
+      if (presentIds.has(file.id)) continue;
+      presentIds.add(file.id);
+      chunk.push(file);
+      if (chunk.length === 500) {
+        await writeMediaChunk(env, chunk);
+        chunk = [];
+      }
+    }
+  }
+  if (chunk.length) await writeMediaChunk(env, chunk);
+  let after = "";
+  while (true) {
+    const { results } = await env.DB.prepare(`
+      SELECT file_id FROM media_metadata INDEXED BY gallery_active_ids WHERE deleted_at IS NULL AND file_id > ?1
+      ORDER BY file_id LIMIT 1000
+    `).bind(after).all();
+    const missing = results.filter(row => !presentIds.has(row.file_id)).map(row => row.file_id);
+    if (missing.length) {
+      await env.DB.prepare(`
+        UPDATE media_metadata SET deleted_at = ?1 WHERE deleted_at IS NULL AND synced_at <= ?1
+        AND file_id IN (SELECT value FROM json_each(?2))
+      `).bind(started, JSON.stringify(missing)).run();
+    }
+    if (results.length < 1000) break;
+    after = results.at(-1).file_id;
+  }
+  return presentIds.size;
+}
+
+async function writeMediaChunk(env, files) {
   const existingMedia = await env.DB.prepare(
     `SELECT file_id, name, mime_type, size_bytes, width, height, duration_millis,
             captured_at, drive_created_at, modified_time, capture_date_source,
             needs_embedded_date, identity_key, deleted_at
-     FROM media_metadata`
-  ).all();
+     FROM media_metadata WHERE file_id IN (SELECT value FROM json_each(?1))`
+  ).bind(JSON.stringify(files.map(file => file.id))).all();
   const existingById = new Map(
     (existingMedia.results || []).map(row => [row.file_id, row])
   );
-  if (files.some(file => {
-    const existing = existingById.get(file.id);
-    return !existing || existing.deleted_at !== null;
-  })) {
-  }
-
   const writeStatements = [];
-  const staleStatements = [];
-  for (const row of existingMedia.results || []) {
-    if (row.deleted_at === null && !presentIds.has(row.file_id)) {
-      staleStatements.push(env.DB.prepare(
-        "UPDATE media_metadata SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE file_id = ?1"
-      ).bind(row.file_id));
-    }
-  }
   for (const file of files) {
     const item = publicFile(file);
     const existing = existingById.get(item.id);
-    if (
-      existing?.capture_date_source === "embedded" &&
-      existing.captured_at &&
-      existing.modified_time === item.modifiedTime &&
-      existing.needs_embedded_date === 0
-    ) {
-      item.capturedAt = existing.captured_at;
-      item.captureDateSource = "embedded";
+    const unchanged = existing && existing.modified_time === item.modifiedTime &&
+      existing.mime_type === item.mimeType && nullableNumber(existing.size_bytes) === nullableNumber(item.sizeBytes);
+    if (unchanged && !existing.needs_embedded_date) {
+      if (existing.capture_date_source === "embedded" && existing.captured_at) {
+        item.capturedAt = existing.captured_at;
+        item.captureDateSource = "embedded";
+      }
       item.needsEmbeddedDate = false;
     }
+    if (existing?.identity_key && !mediaMetadataNeedsWrite(existing, item, existing.identity_key)) continue;
     const identityKey = await mediaIdentityKey(item);
-    const needsWrite = mediaMetadataNeedsWrite(existing, item, identityKey);
-    if (needsWrite) {
-      writeStatements.push(env.DB.prepare(`
-        INSERT INTO media_metadata (
-          file_id, name, mime_type, size_bytes, width, height, duration_millis,
-          captured_at, drive_created_at, modified_time, capture_date_source,
-          needs_embedded_date, identity_key, deleted_at, synced_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-        ON CONFLICT(file_id) DO UPDATE SET
-          name = excluded.name,
-          mime_type = excluded.mime_type,
-          size_bytes = excluded.size_bytes,
-          width = excluded.width,
-          height = excluded.height,
-          duration_millis = excluded.duration_millis,
-          captured_at = excluded.captured_at,
-          drive_created_at = excluded.drive_created_at,
-          modified_time = excluded.modified_time,
-          capture_date_source = excluded.capture_date_source,
-          needs_embedded_date = excluded.needs_embedded_date,
-          identity_key = excluded.identity_key,
-          deleted_at = NULL,
-          synced_at = excluded.synced_at
-        WHERE excluded.name IS NOT media_metadata.name
-           OR excluded.mime_type IS NOT media_metadata.mime_type
-           OR excluded.size_bytes IS NOT media_metadata.size_bytes
-           OR excluded.width IS NOT media_metadata.width
-           OR excluded.height IS NOT media_metadata.height
-           OR excluded.duration_millis IS NOT media_metadata.duration_millis
-           OR excluded.captured_at IS NOT media_metadata.captured_at
-           OR excluded.drive_created_at IS NOT media_metadata.drive_created_at
-           OR excluded.modified_time IS NOT media_metadata.modified_time
-           OR excluded.capture_date_source IS NOT media_metadata.capture_date_source
-           OR excluded.needs_embedded_date IS NOT media_metadata.needs_embedded_date
-           OR excluded.identity_key IS NOT media_metadata.identity_key
-      `).bind(
-        item.id, item.name, item.mimeType, item.sizeBytes, item.width, item.height,
-        item.durationMillis, item.capturedAt, item.driveCreatedAt, item.modifiedTime,
-        item.captureDateSource, item.needsEmbeddedDate ? 1 : 0, identityKey
-      ));
-    }
+    writeStatements.push(env.DB.prepare(`
+      INSERT INTO media_metadata (
+        file_id, name, mime_type, size_bytes, width, height, duration_millis,
+        captured_at, drive_created_at, modified_time, capture_date_source,
+        needs_embedded_date, identity_key, deleted_at, synced_at
+      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      ON CONFLICT(file_id) DO UPDATE SET
+        name = excluded.name,
+        mime_type = excluded.mime_type,
+        size_bytes = excluded.size_bytes,
+        width = excluded.width,
+        height = excluded.height,
+        duration_millis = excluded.duration_millis,
+        captured_at = excluded.captured_at,
+        drive_created_at = excluded.drive_created_at,
+        modified_time = excluded.modified_time,
+        capture_date_source = excluded.capture_date_source,
+        needs_embedded_date = excluded.needs_embedded_date,
+        identity_key = excluded.identity_key,
+        deleted_at = NULL,
+        synced_at = excluded.synced_at
+      WHERE media_metadata.deleted_at IS NOT NULL
+         OR excluded.name IS NOT media_metadata.name
+         OR excluded.mime_type IS NOT media_metadata.mime_type
+         OR excluded.size_bytes IS NOT media_metadata.size_bytes
+         OR excluded.width IS NOT media_metadata.width
+         OR excluded.height IS NOT media_metadata.height
+         OR excluded.duration_millis IS NOT media_metadata.duration_millis
+         OR excluded.captured_at IS NOT media_metadata.captured_at
+         OR excluded.drive_created_at IS NOT media_metadata.drive_created_at
+         OR excluded.modified_time IS NOT media_metadata.modified_time
+         OR excluded.capture_date_source IS NOT media_metadata.capture_date_source
+         OR excluded.needs_embedded_date IS NOT media_metadata.needs_embedded_date
+         OR excluded.identity_key IS NOT media_metadata.identity_key
+    `).bind(
+      item.id, item.name, item.mimeType, item.sizeBytes, item.width, item.height,
+      item.durationMillis, item.capturedAt, item.driveCreatedAt, item.modifiedTime,
+      item.captureDateSource, item.needsEmbeddedDate ? 1 : 0, identityKey
+    ));
   }
-
-  if (!writeStatements.length && !staleStatements.length) return files.length;
 
   for (let index = 0; index < writeStatements.length; index += 100) {
     await env.DB.batch(writeStatements.slice(index, index + 100));
   }
-  for (let index = 0; index < staleStatements.length; index += 100) {
-    await env.DB.batch(staleStatements.slice(index, index + 100));
-  }
-  return files.length;
 }
-async function createCachedMediaDateBatches(files, secret) {
-  const pending = files.filter(file => file.needsEmbeddedDate);
-  const batches = [];
-  for (let index = 0; index < pending.length; index += MEDIA_DATE_BATCH_SIZE) {
-    const batchFiles = pending.slice(index, index + MEDIA_DATE_BATCH_SIZE).map(file => ({
-      id: file.id,
-      mimeType: file.mimeType,
-      size: Number(file.sizeBytes) || 0,
-      modifiedTime: file.modifiedTime || ""
-    }));
-    const token = await signSession({
-      sub: "media-date-batch",
-      files: batchFiles,
-      exp: Math.floor(Date.now() / 1000) + 60 * 30
-    }, secret);
-    batches.push({ ids: batchFiles.map(file => file.id), token });
+
+// Only the scheduled job reads embedded dates. Store successful checks, including
+// files without a capture date, until their Drive version changes.
+export async function scanPendingDates(env, getToken = getDriveAccessToken) {
+  // Reserve half a batch for items still sorted by upload or modification
+  // time. Always advance the ordinary queue even if the same files fail.
+  const { results } = await env.DB.prepare(`
+    WITH urgent AS (
+      SELECT file_id FROM media_metadata INDEXED BY gallery_missing_dates
+      WHERE deleted_at IS NULL AND needs_embedded_date = 1 AND capture_date_source IN ('drive-created','unknown')
+      ORDER BY synced_at, file_id LIMIT ${MEDIA_DATE_BATCH_SIZE / 2}
+    ), pending AS (
+      SELECT file_id FROM media_metadata INDEXED BY gallery_pending_dates
+      WHERE deleted_at IS NULL AND needs_embedded_date = 1
+      ORDER BY synced_at, file_id LIMIT ${MEDIA_DATE_BATCH_SIZE}
+    )
+    SELECT file_id, mime_type, size_bytes, modified_time FROM media_metadata
+    WHERE file_id IN (SELECT file_id FROM urgent UNION ALL SELECT file_id FROM pending)
+    ORDER BY file_id IN (SELECT file_id FROM urgent) DESC, synced_at, file_id LIMIT ${MEDIA_DATE_BATCH_SIZE}
+  `).all();
+  if (!results.length) return 0;
+  const token = await getToken(env);
+  const updates = [];
+  for (const row of results) {
+    const file = { id:row.file_id, mimeType:row.mime_type, size:Number(row.size_bytes), modifiedTime:row.modified_time };
+    let capturedAt = null;
+    let retry = 0;
+    try {
+      capturedAt = await resolveEmbeddedDate(file, token);
+    } catch {
+      // Move a transient failure behind pending files instead of blocking the queue.
+      retry = 1;
+    }
+    updates.push(env.DB.prepare(`
+      UPDATE media_metadata SET captured_at = coalesce(?1, captured_at),
+        capture_date_source = CASE WHEN ?1 IS NULL THEN capture_date_source ELSE 'embedded' END,
+        needs_embedded_date = ?2, synced_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+      WHERE file_id = ?3 AND modified_time IS ?4 AND size_bytes IS ?5
+        AND deleted_at IS NULL AND needs_embedded_date = 1
+    `).bind(capturedAt, retry, row.file_id, row.modified_time, row.size_bytes));
   }
-  return batches;
+  await env.DB.batch(updates);
+  return updates.length;
 }
-async function readActiveMediaMetadata(env) {
-  const output = [];
-  let offset = 0;
-  while (true) {
-    const page = await env.DB.prepare(
-      "SELECT * FROM media_metadata WHERE deleted_at IS NULL ORDER BY captured_at DESC LIMIT 1000 OFFSET ?1"
-    ).bind(offset).all();
-    const rows = page.results || [];
-    output.push(...rows);
-    if (rows.length < 1000) break;
-    offset += rows.length;
-  }
-  return output;
-}
+
 async function readDriveRange(token, fileId, start, end) {
   const response = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`, {
     headers: {
@@ -590,8 +655,8 @@ async function readDriveRange(token, fileId, start, end) {
   }
   throw new Error(`Drive metadata range fetch failed (${response.status})`);
 }
-async function resolveEmbeddedDate(file, token) {
-  const cacheKey = `${file.id}:${file.modifiedTime}`;
+export async function resolveEmbeddedDate(file, token) {
+  const cacheKey = `${file.id}:${file.modifiedTime}:${file.size}`;
   if (embeddedDateCache.has(cacheKey)) return embeddedDateCache.get(cacheKey);
 
   const size = file.size;
@@ -645,9 +710,9 @@ function redirectResponse(location, cookies = []) {
 function loginRedirect(request, error, cookies = [], details = {}) {
   const url = new URL("/", request.url);
   if (error) url.searchParams.set("error", error);
-  if (details.email) url.searchParams.set("email", details.email);
+  if (details.email) url.hash = new URLSearchParams({ email: details.email }).toString();
   if (details.requestSent) url.searchParams.set("request", "sent");
-  return redirectResponse(`${url.pathname}${url.search}`, cookies);
+  return redirectResponse(`${url.pathname}${url.search}${url.hash}`, cookies);
 }
 function randomUrlToken() {
   return b64url(crypto.getRandomValues(new Uint8Array(32)));
@@ -792,18 +857,69 @@ export function contentDispositionFilename(name) {
   );
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
+export function largePreviewLink(link, full = false) {
+  const suffix = full ? "=s0" : "=s2560";
+  const url = new URL(link);
+  // Preserve the opaque Drive token and any query parameters.
+  if (/=(?:s\d+|w\d+(?:-h\d+)?)(?:-[a-z\d]+)*$/i.test(url.pathname)) {
+    url.pathname = url.pathname.replace(/=[^/=]+$/, suffix);
+  } else if (url.hostname.endsWith(".googleusercontent.com")) {
+    url.pathname += suffix;
+  }
+  return url.href;
+}
+
+export function gridThumbnailVersion(request, file, email) {
+  const params = new URL(request.url).searchParams;
+  if (!file.thumbnailLink || !file.modifiedTime || params.has("preview") ||
+      params.get("v") !== file.modifiedTime ||
+      request.headers.get("X-Gallery-Account") !== encodeURIComponent(email)) return null;
+  return file.modifiedTime;
+}
+
 async function serveMedia(request, env, fileId, thumbnail = false, download = false) {
   const authenticated = await getAuthenticatedUser(request, env);
   if (!authenticated) return json({ error: "Unauthorized" }, 401, { "www-authenticate": "Session" });
+  const offlineAccount = request.headers.get("X-Offline-Account");
+  if (offlineAccount && offlineAccount !== encodeURIComponent(authenticated.email)) {
+    return json({ error: "Account changed" }, 403);
+  }
 
   const token = await getDriveAccessToken(env);
   const file = await getMediaFileInGallery(token, env.DRIVE_FOLDER_ID, fileId);
   if (!file) return json({ error: "Not found" }, 404);
 
+  // Let the player plan byte ranges without opening a second media stream.
+  if (request.method === "HEAD") {
+    const headers = new Headers({
+      "content-type": file.mimeType,
+      "accept-ranges": "bytes",
+      "cache-control": "private, no-store",
+      "x-content-type-options": "nosniff"
+    });
+    if (/^\d+$/.test(String(file.size))) headers.set("content-length", String(file.size));
+    return new Response(null, { headers });
+  }
+
+  // Only confirm a local copy after checking both account and Drive membership.
+  const version = thumbnail && gridThumbnailVersion(request, file, authenticated.email);
+  if (version && request.headers.get("X-Thumbnail-Version") === version) {
+    return new Response(null, { status: 204, headers: {
+      "cache-control": "private, no-store", "X-Thumbnail-Version": version
+    } });
+  }
   let upstream;
+  if (thumbnail && !file.thumbnailLink) {
+    if (offlineAccount) return json({ error: "Preview unavailable" }, 404);
+    if (!file.mimeType.startsWith("image/")) return json({ error: "Thumbnail unavailable" }, 404);
+    thumbnail = false;
+  }
   if (thumbnail) {
-    if (!file.thumbnailLink) return json({ error: "Thumbnail unavailable" }, 404);
-    upstream = await fetch(file.thumbnailLink, { headers: { authorization: `Bearer ${token}` } });
+    const preview = new URL(request.url).searchParams.get("preview");
+    const link = preview === "large" || preview === "full"
+      ? largePreviewLink(file.thumbnailLink, preview === "full")
+      : file.thumbnailLink;
+    upstream = await fetch(link, { headers: { authorization: `Bearer ${token}` } });
   } else {
     const headers = {};
     const range = request.headers.get("Range");
@@ -816,7 +932,7 @@ async function serveMedia(request, env, fileId, thumbnail = false, download = fa
     const size = Number(file.size);
     const headers = new Headers({
       "accept-ranges": "bytes",
-      "cache-control": "private, max-age=3600, stale-while-revalidate=86400, no-transform"
+      "cache-control": "private, no-store"
     });
     if (Number.isSafeInteger(size) && size >= 0) headers.set("content-range", `bytes */${size}`);
     return new Response(null, { status: 416, headers });
@@ -832,10 +948,14 @@ async function serveMedia(request, env, fileId, thumbnail = false, download = fa
     return json({ error: "Unsupported media type" }, 415);
   }
   const headers = new Headers({
-    "cache-control": thumbnail ? "private, max-age=604800, stale-while-revalidate=2592000" : "private, max-age=3600, stale-while-revalidate=86400, no-transform",
+    "cache-control": "private, no-store",
     "x-content-type-options": "nosniff",
     "content-type": responseContentType
   });
+  if (version && upstream.status === 200 && isSafeMediaMimeType(normalizedUpstreamType) &&
+      normalizedUpstreamType.startsWith("image/")) {
+    headers.set("X-Thumbnail-Version", version);
+  }
   if (!thumbnail) {
     headers.set("accept-ranges", "bytes");
     headers.set("vary", "Range, Cookie");
@@ -900,56 +1020,41 @@ export default {
         return json({ ok: true, sessionId });
       }
 
-      if (url.pathname === "/api/analytics/pulse" && request.method === "POST") {
+      if (["/api/analytics/pulse", "/api/analytics/end"].includes(url.pathname) && request.method === "POST") {
         const user = await getAuthenticatedUser(request, env);
         if (!user) return json({ error: "Unauthorized" }, 401);
-        if (!env.DB) throw new Error("D1 binding DB is not configured");
-        let body;
-        try { body = await request.json(); }
-        catch { return json({ error: "Invalid analytics session" }, 400); }
+        const body = await request.json().catch(() => null);
+        const ending = url.pathname.endsWith("/end");
         const sessionId = typeof body?.sessionId === "string" ? body.sessionId : "";
-        const seconds = Number(body?.seconds);
-        if (!sessionId || !Number.isSafeInteger(seconds) || seconds < 1 || seconds > 60) {
+        // Older open tabs send a delta. New tabs send cumulative visible time
+        // so that a lost, delayed or repeated pulse cannot double-count a visit.
+        const cumulative = body?.elapsed !== undefined;
+        const seconds = cumulative ? body.elapsed : ending ? 0 : body?.seconds;
+        if (!sessionId || !Number.isSafeInteger(seconds) || seconds < 0 || (!cumulative && seconds > 60)) {
           return json({ error: "Invalid analytics session" }, 400);
         }
         const now = new Date().toISOString();
-        const session = await env.DB.prepare(
-          "SELECT email, end_at FROM website_visit_sessions WHERE id = ?1"
-        ).bind(sessionId).first();
-        if (!session || session.email !== user.email || session.end_at) {
-          return json({ error: "Analytics session not found" }, 404);
-        }
-        await env.DB.batch([
-          env.DB.prepare(
-            "UPDATE website_visit_sessions SET duration_seconds = duration_seconds + ?1, last_pulse_at = ?2 WHERE id = ?3"
-          ).bind(seconds, now, sessionId),
-          env.DB.prepare(
-            "UPDATE website_visit_totals SET total_seconds = total_seconds + ?1 WHERE email = ?2"
-          ).bind(seconds, user.email)
+        const [, updated] = await env.DB.batch([
+          env.DB.prepare(`
+            UPDATE website_visit_totals SET total_seconds = total_seconds + coalesce((
+              SELECT max(0, min(unixepoch(?1) - unixepoch(start_at),
+                CASE WHEN ?2 THEN ?3 ELSE duration_seconds + ?3 END) - duration_seconds)
+              FROM website_visit_sessions WHERE id = ?4 AND email = ?5 AND end_at IS NULL
+            ), 0) WHERE email = ?5
+          `).bind(now, Number(cumulative), seconds, sessionId, user.email),
+          env.DB.prepare(`
+            UPDATE website_visit_sessions
+            SET duration_seconds = max(duration_seconds, min(unixepoch(?1) - unixepoch(start_at),
+                  CASE WHEN ?2 THEN ?3 ELSE duration_seconds + ?3 END)),
+                last_pulse_at = max(last_pulse_at, ?1), end_at = ?6
+            WHERE id = ?4 AND email = ?5 AND end_at IS NULL
+          `).bind(now, Number(cumulative), seconds, sessionId, user.email, ending ? now : null)
         ]);
-        return json({ ok: true });
-      }
-
-      if (url.pathname === "/api/analytics/end" && request.method === "POST") {
-        const user = await getAuthenticatedUser(request, env);
-        if (!user) return json({ error: "Unauthorized" }, 401);
-        if (!env.DB) throw new Error("D1 binding DB is not configured");
-        let body;
-        try { body = await request.json(); }
-        catch { return json({ error: "Invalid analytics session" }, 400); }
-        const sessionId = typeof body?.sessionId === "string" ? body.sessionId : "";
-        if (!sessionId) return json({ error: "Invalid analytics session" }, 400);
-        const now = new Date().toISOString();
-        const session = await env.DB.prepare(
-          "SELECT email, end_at FROM website_visit_sessions WHERE id = ?1"
-        ).bind(sessionId).first();
-        if (!session || session.email !== user.email) {
-          return json({ error: "Analytics session not found" }, 404);
-        }
-        if (!session.end_at) {
-          await env.DB.prepare(
-            "UPDATE website_visit_sessions SET end_at = ?1 WHERE id = ?2"
-          ).bind(now, sessionId).run();
+        if (!updated.meta.changes) {
+          const closed = ending && await env.DB.prepare(
+            "SELECT 1 FROM website_visit_sessions WHERE id = ?1 AND email = ?2 AND end_at IS NOT NULL"
+          ).bind(sessionId, user.email).first();
+          if (!closed) return json({ error: "Analytics session not found" }, 404);
         }
         return json({ ok: true });
       }
@@ -1002,11 +1107,11 @@ export default {
         let body;
         try { body = await request.json(); }
         catch { return json({ error: "Invalid upload details" }, 400); }
-        const name = typeof body.name === "string" ? body.name.trim().slice(0, 255) : "";
-        const mimeType = typeof body.mimeType === "string" ? body.mimeType : "";
-        const sizeBytes = Number(body.sizeBytes);
+        const name = typeof body?.name === "string" ? body.name.trim().slice(0, 255) : "";
+        const mimeType = typeof body?.mimeType === "string" ? body.mimeType.split(";")[0].trim().toLowerCase() : "";
+        const sizeBytes = Number(body?.sizeBytes);
         // Older clients may omit the timestamp. Never substitute the upload time for a capture date.
-        const modifiedTime = Number.isSafeInteger(body.lastModified) &&
+        const modifiedTime = Number.isSafeInteger(body?.lastModified) &&
           body.lastModified >= -62135596800000 && body.lastModified <= 253402300799999
           ? new Date(body.lastModified).toISOString() : null;
         if (!name || !mimeType) return json({ error: "Photo or video details are required" }, 400);
@@ -1052,7 +1157,7 @@ export default {
         if (!user) return json({ error: "Unauthorized" }, 401);
         if (!env.DB) throw new Error("D1 binding DB is not configured");
         const uploadId = url.searchParams.get("uploadId");
-        const offset = Number(url.searchParams.get("offset"));
+        const offset = Number(url.searchParams.get("offset") || NaN);
         if (!uploadId || !Number.isSafeInteger(offset) || offset < 0) {
           return json({ error: "Invalid upload chunk" }, 400);
         }
@@ -1072,11 +1177,7 @@ export default {
           return json({ error: "Upload chunks must be between 1 byte and 8 MB" }, 400);
         }
         const end = offset + bytes.length - 1;
-        if (end >= Number(session.size_bytes)) {
-          if (offset + bytes.length !== Number(session.size_bytes)) {
-            return json({ error: "Upload content does not match the declared size" }, 400);
-          }
-        }
+        if (end >= Number(session.size_bytes)) return json({ error: "Upload content does not match the declared size" }, 400);
         try {
           const accessToken = await getOwnerDriveAccessToken(env);
           const response = await fetch(session.resumable_uri, {
@@ -1091,20 +1192,26 @@ export default {
           });
           const uploadedBytes = offset + bytes.length;
           if (response.status === 308) {
+            const range = /^bytes=0-(\d+)$/i.exec(response.headers.get("range") || "");
+            const confirmed = range ? Number(range[1]) + 1 : 0;
+            if (confirmed <= offset || confirmed > uploadedBytes || confirmed >= Number(session.size_bytes)) {
+              throw new Error("Invalid upload acknowledgement");
+            }
             await env.DB.prepare(
               "UPDATE upload_sessions SET uploaded_bytes = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?2"
-            ).bind(uploadedBytes, uploadId).run();
-            return json({ ok: true, uploadedBytes, complete: false });
+            ).bind(confirmed, uploadId).run();
+            return json({ ok: true, uploadedBytes: confirmed, complete: false });
           }
-          if (!response.ok) throw new Error("Upload transfer failed");
+          if (!response.ok || uploadedBytes !== Number(session.size_bytes)) throw new Error("Upload transfer failed");
           const uploaded = await response.json();
+          if (!uploaded?.id) throw new Error("Missing uploaded file");
           await env.DB.prepare(
-            "UPDATE upload_sessions SET uploaded_bytes = ?1, drive_file_id = ?2, uploader_name = ?4, status = 'complete', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?3"
-          ).bind(uploadedBytes, uploaded.id || null, uploadId, user.name).run();
+            "UPDATE upload_sessions SET uploaded_bytes = ?1, drive_file_id = ?2, uploader_name = ?4, status = 'complete', resumable_uri = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?3"
+          ).bind(uploadedBytes, uploaded.id, uploadId, user.name).run();
           return json({ ok: true, uploadedBytes, complete: true });
         } catch {
           await env.DB.prepare(
-            "UPDATE upload_sessions SET status = 'failed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1"
+            "UPDATE upload_sessions SET status = 'failed', resumable_uri = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1 AND status = 'uploading'"
           ).bind(uploadId).run();
           return json({ error: "Upload interrupted. Please retry." }, 502);
         }
@@ -1143,6 +1250,22 @@ export default {
         return json({ ok: true });
       }
 
+      if (url.pathname === "/api/admin/activity" && request.method === "GET") {
+        if (!await requireAdmin(request, env)) return json({ error: "Unauthorized" }, 401);
+        const activity = await env.DB.prepare(`
+          SELECT email, start_at, last_pulse_at, end_at, duration_seconds,
+            (end_at IS NULL AND last_pulse_at >= ?1) AS online,
+            rowid AS cursor
+          FROM website_visit_sessions
+          WHERE rowid < ?2
+          ORDER BY rowid DESC LIMIT 101
+        `).bind(new Date(Date.now() - 25000).toISOString(),
+          Number(url.searchParams.get("before")) || Number.MAX_SAFE_INTEGER).all();
+        return Response.json({ activity: activity.results || [] }, {
+          headers: { "Cache-Control": "private, no-store" }
+        });
+      }
+
       if (url.pathname === "/api/admin/viewers") {
         const admin = await requireAdmin(request, env);
         if (!admin) return json({ error: "Unauthorized" }, 401);
@@ -1160,11 +1283,6 @@ export default {
             WHERE u.photos > coalesce(d.photos, 0) OR u.videos > coalesce(d.videos, 0)
             ORDER BY u.last_at DESC
           `).bind(admin.email).all();
-          const activity = await env.DB.prepare(`
-            SELECT email, visit_count, total_seconds, last_visit_at
-            FROM website_visit_totals
-            ORDER BY last_visit_at DESC
-          `).all();
           let requests = { results: [] };
           let accessRequestsTableAvailable = true;
           try {
@@ -1178,7 +1296,6 @@ export default {
           return json({
             admins: [...parseAdminEmails(env.ADMIN_EMAILS)],
             viewers: result.results || [],
-            activity: activity.results || [],
             uploadNotices: notices.results || [],
             accessRequests: requests.results || [],
             accessRequestsTableAvailable
@@ -1215,10 +1332,11 @@ export default {
         if (!email) return json({ error: "Only Gmail addresses can request access" }, 400);
         try {
           await env.DB.prepare(
-            "INSERT INTO access_requests (email) VALUES (?1) ON CONFLICT(email) DO UPDATE SET resolved_at = NULL"
+            "INSERT INTO access_requests (email) VALUES (?1) ON CONFLICT(email) DO UPDATE SET requested_by = NULL, requested_at = excluded.requested_at, resolved_at = NULL"
           ).bind(email).run();
         } catch (error) {
-          console.error("Could not store access request; applying migration 0007 may be required", error);
+          console.error("Could not store access request", error);
+          return json({ error: "Could not save your request. Please try again." }, 503);
         }
         try { await sendAccessRequestEmail(env, email); }
         catch (error) { console.error("Could not send access-request email", error); }
@@ -1275,59 +1393,25 @@ export default {
         return json({ error: "Method not allowed" }, 405);
       }
 
-      if (url.pathname === "/api/media-dates" && request.method === "POST") {
-        if (!(await getAuthenticatedUser(request, env))) return json({ error: "Unauthorized" }, 401);
-        let body;
-        try { body = await request.json(); }
-        catch { return json({ error: "Invalid media date batch" }, 400); }
-        if (!body || typeof body !== "object" || !Array.isArray(body.ids) ||
-            body.ids.length === 0 || body.ids.length > MEDIA_DATE_BATCH_SIZE ||
-            body.ids.some(id => typeof id !== "string") || new Set(body.ids).size !== body.ids.length) {
-          return json({ error: "Invalid media date batch" }, 400);
-        }
-        const payload = await verifySignedPayload(body.token, env.SESSION_SECRET);
-        if (payload?.sub !== "media-date-batch" || !Array.isArray(payload.files)) {
-          return json({ error: "Invalid or expired media date batch" }, 403);
-        }
-        const filesById = new Map(payload.files.map(file => [file.id, file]));
-        const files = body.ids.map(id => filesById.get(id));
-        if (files.some(file => !file)) return json({ error: "Media date batch contains an unauthorized file" }, 403);
-        const driveToken = await getDriveAccessToken(env);
-        const dates = await Promise.all(files.map(async file => ({
-          id: file.id,
-          capturedAt: await resolveEmbeddedDate(file, driveToken)
-        })));
-        return json({ dates });
-      }
-
       if (url.pathname === "/api/photos" && request.method === "GET") {
-        if (!(await getAuthenticatedUser(request, env))) return json({ error: "Unauthorized" }, 401);
+        const user = await getAuthenticatedUser(request, env);
+        if (!user) return json({ error: "Unauthorized" }, 401);
         if (!env.DB) throw new Error("D1 binding DB is not configured");
-
-        let photos = (await readActiveMediaMetadata(env)).map(publicCachedFile);
+        let refreshFailed = false;
         if (url.searchParams.get("refresh") === "1") {
           try {
             const token = await getDriveAccessToken(env);
             await syncMediaMetadata(env, token);
-            photos = (await readActiveMediaMetadata(env)).map(publicCachedFile);
           } catch (error) {
+            refreshFailed = true;
             console.warn("Drive refresh used cached media metadata", error);
           }
         }
 
-        photos = photos.sort((a, b) => {
-          const aDate = ["embedded", "filename", "drive-capture"].includes(a.captureDateSource)
-            ? a.capturedAt || a.modifiedTime || a.driveCreatedAt
-            : a.modifiedTime || a.driveCreatedAt || a.capturedAt;
-          const bDate = ["embedded", "filename", "drive-capture"].includes(b.captureDateSource)
-            ? b.capturedAt || b.modifiedTime || b.driveCreatedAt
-            : b.modifiedTime || b.driveCreatedAt || b.capturedAt;
-          if (!aDate) return bDate ? 1 : a.name.localeCompare(b.name);
-          if (!bDate) return -1;
-          return Date.parse(bDate) - Date.parse(aDate) || a.name.localeCompare(b.name);
-        });
-        const dateBatches = await createCachedMediaDateBatches(photos, env.SESSION_SECRET);
-        return json({ photos, dateBatches });
+        const result = await readGalleryPage(env.DB, user.email, url.searchParams);
+        if (!result) return json({ error: "Invalid gallery filter or page" }, 400);
+        const { rows, summary, page } = result;
+        return json({ photos: rows.map(publicCachedFile), summary, page, refreshFailed });
       }
 
       if (url.pathname === "/api/admin/media") {
@@ -1374,8 +1458,8 @@ export default {
       }
 
       const mediaMatch = url.pathname.match(/^\/api\/(media|thumbnail)\/([a-zA-Z0-9_-]+)$/);
-      if (mediaMatch && request.method === "GET") {
-        return serveMedia(
+      if (mediaMatch && (request.method === "GET" || (mediaMatch[1] === "media" && request.method === "HEAD"))) {
+        return await serveMedia(
           request,
           env,
           mediaMatch[2],
@@ -1394,10 +1478,10 @@ export default {
   async scheduled(_event, env, ctx) {
     ctx.waitUntil((async () => {
       try {
-        const token = await getDriveAccessToken(env);
-        await syncMediaMetadata(env, token);
+        if (_event.cron === "2-59/5 * * * *") await scanPendingDates(env);
+        else await syncMediaMetadata(env, await getDriveAccessToken(env));
       } catch (error) {
-        console.warn("Scheduled Drive sync could not update cached metadata", error);
+        console.warn("Scheduled gallery update failed", error);
       }
     })());
   }

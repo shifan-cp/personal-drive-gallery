@@ -1,22 +1,21 @@
 const TIME_ZONE = "Asia/Kolkata";
+const calendar = new Intl.DateTimeFormat("en", {
+  timeZone: TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit"
+});
+const displayFormats = new Map();
 
 function partsFor(value) {
   if (value === null || value === undefined || value === "") return null;
   const date = value instanceof Date ? value : new Date(value);
   if (!Number.isFinite(date.getTime())) return null;
-  const parts = new Intl.DateTimeFormat("en", {
-    timeZone: TIME_ZONE,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit"
-  }).formatToParts(date);
+  const parts = calendar.formatToParts(date);
   const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
   return { year: values.year, month: values.month, day: values.day };
 }
 
 export function whatsappFilenameCaptureDate(name) {
   if (typeof name !== "string") return null;
-  const match = name.match(/^(?:IMG|VID)-(\d{4})(\d{2})(\d{2})-WA\d+\.[a-z0-9]{2,5}$/i);
+  const match = name.match(/^(?:IMG|VID)-(\d{4})(\d{2})(\d{2})-WA\d+(?:_\d+| ?\(\d+\))?\.[a-z0-9]{2,5}$/i);
   if (!match) return null;
   const year = Number(match[1]);
   const month = Number(match[2]);
@@ -32,7 +31,7 @@ export function whatsappFilenameCaptureDate(name) {
 
 export function mediaTimelineDate(photo) {
   if (photo.captureDateSource === "filename") return photo.capturedAt || null;
-  if (photo.captureDateSource === "embedded" || photo.captureDateSource === "drive-capture") {
+  if (["embedded", "drive-capture", "camera-filename"].includes(photo.captureDateSource)) {
     return photo.capturedAt || photo.modifiedTime || photo.driveCreatedAt || null;
   }
   return photo.modifiedTime || photo.driveCreatedAt || photo.capturedAt || null;
@@ -67,24 +66,18 @@ export function availableTimelineYears(items) {
 }
 
 export function sortPhotosByMediaDate(items) {
-  return [...items].sort((a, b) => {
-    const aDate = mediaTimelineDate(a);
-    const bDate = mediaTimelineDate(b);
-    const aTime = Date.parse(aDate || "");
-    const bTime = Date.parse(bDate || "");
-    const aValid = Number.isFinite(aTime);
-    const bValid = Number.isFinite(bTime);
-    if (!aValid) return bValid ? 1 : a.name.localeCompare(b.name);
-    if (!bValid) return -1;
-    const aDay = timelineDayKey(aDate);
-    const bDay = timelineDayKey(bDate);
-    if (aDay !== bDay) return bDay.localeCompare(aDay);
-    const aTimeKnown = a.captureDateSource !== "filename";
-    const bTimeKnown = b.captureDateSource !== "filename";
-    if (aTimeKnown !== bTimeKnown) return aTimeKnown ? -1 : 1;
-    if (!aTimeKnown) return a.name.localeCompare(b.name);
-    return bTime - aTime || a.name.localeCompare(b.name);
-  });
+  // Calculate each India-local calendar day once, outside the sort comparator.
+  return items.map(photo => {
+    const date = mediaTimelineDate(photo);
+    const day = timelineDayKey(date);
+    return {
+      photo,
+      day: day === "unknown" ? "" : day,
+      time: day === "unknown" || photo.captureDateSource === "filename" ? -Infinity : new Date(date).getTime()
+    };
+  }).sort((a, b) =>
+    b.day.localeCompare(a.day) || b.time - a.time || a.photo.name.localeCompare(b.photo.name)
+  ).map(entry => entry.photo);
 }
 
 export function timelineMonthKey(value) {
@@ -101,7 +94,11 @@ export function formatTimelineDate(value, options) {
   if (value === null || value === undefined || value === "") return "Date unknown";
   const date = value instanceof Date ? value : new Date(value);
   if (!Number.isFinite(date.getTime())) return "Date unknown";
-  return date.toLocaleDateString(undefined, { ...options, timeZone: TIME_ZONE });
+  const key = JSON.stringify(options);
+  if (!displayFormats.has(key)) {
+    displayFormats.set(key, new Intl.DateTimeFormat(undefined, { ...options, timeZone: TIME_ZONE }));
+  }
+  return displayFormats.get(key).format(date);
 }
 
 export function formatFileSize(value) {

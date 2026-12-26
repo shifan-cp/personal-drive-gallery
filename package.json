@@ -6,9 +6,12 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "node --test"
+    "test": "node --test",
+    "predev": "node prepare-player.js",
+    "predeploy": "node prepare-player.js"
   },
   "devDependencies": {
+    "@libmedia/avplayer-ui": "1.4.0",
     "wrangler": "^4.177.0"
   },
   "dependencies": {
