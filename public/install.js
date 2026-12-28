@@ -39,5 +39,9 @@ document.addEventListener("click", async event => {
     }
   }
   help.querySelector("p").textContent = instructions();
-  help.showModal();
+  if (typeof help.showModal === "function") {
+    help.showModal();
+  } else {
+    window.alert(help.querySelector("p").textContent);
+  }
 });

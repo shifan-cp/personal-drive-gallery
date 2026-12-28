@@ -4,7 +4,21 @@ Little Moments is a self-hosted family gallery built with Google Drive, Cloudfla
 
 This repository contains the application code and a configuration template. To join an existing album, ask its administrator for the private address. To host your own, start with [local setup](#local-setup).
 
-[Use the gallery](#use-the-gallery) · [Offline files](#offline-files-and-device-storage) · [Local setup](#local-setup) · [Testing](#testing) · [Deployment](#deployment) · [Operations](#operations)
+[Screenshots](#screenshots) · [Use the gallery](#use-the-gallery) · [Offline files](#offline-files-and-device-storage) · [Local setup](#local-setup) · [Testing](#testing) · [Deployment](#deployment) · [Operations](#operations)
+
+## Screenshots
+
+The desktop timeline shows the album in light mode. Use the date picker and media tabs to narrow the selection, or open the page count to jump ahead.
+
+![Desktop timeline with a date picker, media filters, page controls and a four-column grid of landscape illustrations](docs/screenshots/timeline.png)
+
+The same sample album is shown below in dark mode on mobile. Lite mode fits fewer items on each page, so the page count is higher.
+
+| Jump to a page | Adjust appearance and performance | Add photos and videos |
+| :---: | :---: | :---: |
+| [![Mobile timeline with numbered buttons and a Go to page field](docs/screenshots/pages.png)](docs/screenshots/pages.png) | [![Account menu with System appearance and Auto selecting Lite](docs/screenshots/preferences.png)](docs/screenshots/preferences.png) | [![Add to album dialog with a file picker and upload limit](docs/screenshots/upload.png)](docs/screenshots/upload.png) |
+
+*Screenshots use a demo account and sample illustrations to keep the family album private.*
 
 ## Use the gallery
 
@@ -12,22 +26,44 @@ This repository contains the application code and a configuration template. To j
 
 Choose **Continue with Google** and select a verified `@gmail.com` account. If the account needs approval, select **Request access**. The confirmation survives a refresh. **Choose a Google account** opens the account picker, and **Back to sign in** returns to the welcome page. After approval, sign in again with the approved address.
 
-Approved viewers can also use **Menu → Request access for someone**. Administrators review requests in **Menu → Manage access**. The request is stored in D1 even if the email notification fails.
+<details>
+<summary>View the welcome screen</summary>
+
+![Welcome screen with Continue with Google, Install app and Appearance controls](docs/screenshots/welcome.png)
+
+</details>
+
+Select your initial in the upper-right corner to open **Menu**. Approved viewers can also use **Menu → Request access for someone**. Administrators review requests in **Menu → Manage access**. The request is stored in D1 even if the email notification fails.
+
+### Appearance and performance
+
+Choose **Appearance** on the welcome screen or in the account menu. **System** follows the device, including changes while the app is open. **Light** and **Dark** stay selected on this device when browser storage is available. The offline gallery includes both preferences under **Display settings**.
+
+The account menu shows the active **Auto** performance level. Data Saver, a slow reported network, up to four CPU threads or up to 4 GB of reported device memory select **Lite**. Devices reporting eight or more threads or at least 8 GB of memory can use **Full**. Other devices use **Balanced**. Choose Lite or Full manually if Auto does not suit your phone. Changing the level returns to the first page.
+
+| Level | Items per page | Concurrent grid requests | Load ahead |
+| --- | ---: | ---: | ---: |
+| Lite | 48 | 2 | 60 px |
+| Balanced | 96 | 4 | 180 px |
+| Full | 160 | 6 | 320 px |
+
+Lite opens large photos with a smaller Drive preview when available. **Load original** opens the source file. Downloads and explicit offline saves keep the original quality in every mode. Lite and touch devices skip hover video players. Saved files use a local index and small posters. The app reads individual originals when opened. Older saves are indexed one at a time on the first visit to Saved offline.
 
 ### Browse and share
 
 | Action | How it works |
 | --- | --- |
-| Find media | Filter by photos, videos, favorites, month or year. Filters cover the whole collection. |
+| Find media | Choose **All**, **Photos**, **Videos** or **Favorites**. The tabs stay at the bottom on phones. Use **All dates** to select a year or month across the whole collection. |
+| Show file details | Select the list icon beside the date picker for filenames, sizes and times. The app remembers this setting on your device. |
 | Collapse dates | Select a month or day heading. Its count covers the current page. Collapsed groups stay closed while browsing in the same session. |
-| Change pages | **Newer** and **Older** move through up to 500 items per page, including within a month. |
+| Change pages | Use **Newer** and **Older** to move one page at a time. Select the page count to choose a nearby page or enter a number in **Go to page** and select **Go**. |
 | View media | Open a card. Use the arrows or keyboard to move between items and across pages. Swipe horizontally on photos. Videos keep their playback controls. |
 | Return to the grid | Use **Back**, **Escape** or the close button. **Forward** can reopen the last item while it remains on the current page. |
 | Keep a favorite | Select **Favorite** in the viewer. Favorites belong to the signed-in account. |
 | Rotate or download | Rotation changes the current view. **Download** retrieves the original file. |
-| Upload | Select **Upload** and choose nonempty images or videos. SVG is excluded. The batch limit is 1 GiB, shown as 1 GB in the app. |
+| Upload | Select **Upload** to choose photos and videos or drag files into the dialog. Review the selection and total size, then press **Upload**. SVG is excluded. The batch limit is 1 GiB, shown as 1 GB in the app. |
 
-Uploads run sequentially in 4 MiB chunks. Keep the dialog open if a transfer fails. Retry skips completed files, checks the last confirmed offset and restarts a failed session when needed. The gallery requests a Drive refresh after the batch completes.
+Uploads run sequentially in 4 MiB chunks. Choose **Pause** to stop sending chunks and **Resume** to check Drive for accepted bytes. Keep the dialog open to preserve retry progress. Closing a paused dialog discards its local retry state. Retry skips completed files, checks the last confirmed offset and restarts a failed session when needed. The gallery requests a Drive refresh after the batch completes.
 
 ### Install the app
 
@@ -39,9 +75,9 @@ A shortcut that opens a regular browser tab may lack offline controls. Little Mo
 
 **Use offline saves only on trusted devices.** Anyone who can open the installed app while disconnected can view saved files. The app does not encrypt local copies. Removing online access cannot erase a disconnected device or copies already downloaded outside the app.
 
-1. Open the installed app while connected. Tap the **cloud with a down arrow** at the top left of a photo or video thumbnail, or open the item and select **Offline**. The separate download button at the top right saves a regular file outside the app.
+1. Open the installed app while connected. Tap the **cloud with a down arrow** at the top left of a photo or video thumbnail, or open the item and select **Offline**. Use **Download** in the viewer to save a regular file outside the app.
 2. Wait for the cloud to turn green and show a check mark before closing the app or disconnecting. You can browse other items while the save finishes.
-3. Open **Menu → Saved offline** to review saved items. Starting the app without a connection shows only this collection.
+3. Select the cloud beside **Upload** or open **Menu → Saved offline** to review saved items. Starting the app without a connection shows only this collection.
 4. Tap the checked cloud or choose **Remove offline** in the viewer to delete a local copy. Saves and removals update other open windows sharing the same browser storage. Removing the item being viewed closes it. Other items can stay open. The Drive original stays in place.
 
 When the connection returns, the app checks the account. If access is still valid, the current viewer stays open until you close it. Sign-out, a confirmed unauthenticated session or a change of account clears saved files. A saved original is a snapshot. Remove it and save again to pick up changes.
@@ -126,9 +162,9 @@ npx.cmd wrangler d1 migrations apply DB --local
 npm.cmd run dev
 ```
 
-Open the local address printed by Wrangler. Sign in as an administrator and use **Menu → Refresh** to populate the new catalog. Browsing reads D1, so a fresh database can legitimately show an empty gallery before its first sync.
+Open the local address printed by Wrangler. Sign in as an administrator and use **Menu → Refresh album** to populate the new catalog. Browsing reads D1, so a fresh database can legitimately show an empty gallery before its first sync.
 
-The active [migrations/](migrations/) start with the `0013` baseline. Apply all pending migrations in order, including `0018_gallery_pages.sql` for paging and monthly totals and `0019_camera_dates.sql` for camera filename ordering and the pending-date index. The [archived migrations](archive/migrations-0001-0012/) are historical fixtures for upgrade tests. Leave them outside the active migration directory.
+The active [migrations/](migrations/) start with the `0013` baseline. Apply all pending migrations in order, including `0018_gallery_pages.sql` for paging and monthly totals and `0019_camera_dates.sql` for camera filename ordering and the pending-date index. Apply `0020_sync.sql` and `0021_refresh_progress.sql` before deploying the Worker. They add staging, coordination and resumable Drive scans in the existing D1 database. The [archived migrations](archive/migrations-0001-0012/) are historical fixtures for upgrade tests. Leave them outside the active migration directory.
 
 Both `npm run dev` and `npm run deploy` run [prepare-player.js](prepare-player.js) first. It copies the pinned [libmedia player](https://github.com/zhaohappy/libmedia/tree/v1.4.0) and license, downloads missing WebAssembly modules and verifies their SHA-256 checksums. The first build needs network access. If invoking Wrangler directly, run `node prepare-player.js` first. The generated `public/player/` directory is ignored by Git.
 
@@ -147,15 +183,22 @@ npm.cmd test -- --test-isolation=none
 
 The tests in [test/](test/) cover authentication, Drive access, uploads, dates, migrations, pagination, activity, install prompts, thumbnails and service-worker behavior. Database tests use in-memory SQLite.
 
-For browser checks, install Microsoft Edge and make `playwright-core` available. It is an optional test dependency. This PowerShell example keeps it outside the project and leaves the lockfile unchanged.
+For cross-browser checks, run the following commands after installing dependencies.
 
 ```powershell
-npm.cmd install --prefix "$env:TEMP\little-moments-pwa-check" --ignore-scripts --no-save playwright-core
-$env:NODE_PATH = "$env:TEMP\little-moments-pwa-check\node_modules"
+node node_modules/playwright-core/cli.js install firefox webkit chromium
+npm.cmd run test:compat
+```
+
+The compatibility suite uses desktop and touch layouts, simulates standalone mode and tests saved images with a local service worker. Firefox uses a narrow touch viewport. WebKit exercises Safari's rendering engine. Real phones are still needed to check home-screen installation, device codecs, and OS storage behavior. The gallery targets current browsers with JavaScript modules. Use HTTPS in production for installation and offline support.
+
+For the extended browser checks, install Microsoft Edge. The project includes Playwright Core in its development dependencies.
+
+```powershell
 node test-support/offline-smoke.cjs
 ```
 
-The [browser test](test-support/offline-smoke.cjs) starts a loopback server with synthetic media and simulated API responses. It checks a 500-item grid, cache clearing, touch and keyboard navigation, responsive layouts, Back and Forward, offline restart, reconnect during playback, cross-window removal and sign-out, and access-request confirmation after reload. It simulates installed mode in Edge. Real-device installation, Google consent and delivery of approval emails require separate checks.
+The [browser test](test-support/offline-smoke.cjs) starts a loopback server with synthetic media and simulated API responses. It checks a simulated 100,000-item album under 4× CPU throttling, a 500-item grid, cache clearing, touch and keyboard navigation, responsive layouts, Back and Forward, offline restart, reconnect during playback, cross-window removal and sign-out, and access-request confirmation after reload. It simulates installed mode in Edge. Real-device installation, Google consent and delivery of approval emails require separate checks.
 
 ## Deployment
 
@@ -163,7 +206,9 @@ The [browser test](test-support/offline-smoke.cjs) starts a loopback server with
 2. Configure production secrets with Wrangler. Repeat the secret command for each required setting. Keep `.dev.vars`, private keys, tokens and database exports out of source control.
 3. Run the tests, apply pending migrations and deploy the Worker and public assets together.
 
-For initial setup or an intentional secret change, use `npx.cmd wrangler secret put SETTING_NAME` with the actual binding name. Replacing `SESSION_SECRET` invalidates existing sessions.
+Use `npm run deploy` in automated builds as well as locally. Supply the private `wrangler.jsonc` in the build environment before deployment. A static-only deployment can serve the sign-in screen while returning 404 for every API route. Do not publish the `public/` directory by itself.
+
+The template lists the required login and Drive secrets under `secrets.required`. Include the upload and email credentials your deployment uses. For a new Worker, supply production values with `npm.cmd run deploy -- --secrets-file <private-file>` using a private file outside the repository. For an existing Worker, use `npx.cmd wrangler secret put SETTING_NAME` for intentional changes. Replacing `SESSION_SECRET` invalidates existing sessions.
 
 ```powershell
 npx.cmd wrangler whoami
@@ -180,10 +225,18 @@ After deployment, verify the sign-in page, `/manifest.webmanifest`, icons and `/
 
 | Worker cron in UTC | Job |
 | --- | --- |
-| `30 */2 * * *` | Scan the Drive tree every two hours, on even hours in India Standard Time. |
-| `2-59/5 * * * *` | Check up to eight pending embedded capture dates every five minutes, starting at minute 2. |
+| `30 */2 * * *` | Start or continue a scan on even hours in India Standard Time. |
+| `2-59/5 * * * *` | Continue an unfinished scan every five minutes, starting at minute 2. When idle, check up to two embedded capture dates. |
 
-The sync groups up to 20 parent folders per Drive query, compares 500 records at a time and skips unchanged writes. It retains file IDs for deletion checks. An incomplete scan can add or update records. Only a complete listing marks missing items as deleted. A later scan restores returning files. File and folder metadata can be reused for up to five minutes in a Worker instance.
+### Refresh and Free plan usage
+
+Each Worker invocation checks one Drive page with up to 160 entries across up to 20 parent folders. The new cursor and a packed list of the page's IDs are saved in D1. Changed files stay in staging. Publication and removal of missing files happen together after every page succeeds. If Drive reports an incomplete search, the album keeps its previous contents. Temporary timeouts leave the last complete page available for retry. The Worker checks for stale locks after 90 seconds and restarts abandoned scans after an hour without progress.
+
+**Menu → Refresh album** runs consecutive steps while the app is open. **Finish now** continues a scheduled scan. A single browser action runs at most 100 steps. The background schedule continues if the tab closes. Uploads start a fresh listing so a file in a previously scanned directory can be picked up. When a refresh is busy, wait briefly and use **Retry**. Do not delete the lock or staging rows by hand.
+
+An example with 1,619 files and no subfolders takes 11 full or partial Drive pages. In the background that can take about 50 minutes. A manual refresh can finish much sooner. The thumbnail queue limits simultaneous requests to six, or two when the browser reports Data Saver. Private previews are still verified online before reuse.
+
+This uses the existing database, Worker and two schedules. Monitor CPU time and request counts in Workers Metrics alongside D1 rows read and written. Paid services are unnecessary for these changes. Usage varies with folder layout, account activity, uploads and other projects sharing the account.
 
 The timeline groups items by India Standard Time. It prefers an embedded capture date when available, then Drive capture metadata, recognized camera or WhatsApp filenames, modification time and Drive creation time. Date-only WhatsApp files follow timed items on the same day. Unknown dates appear last. Background checks can move items to earlier dates without changing the originals.
 
@@ -197,8 +250,8 @@ WHERE deleted_at IS NULL AND needs_embedded_date = 1;
 
 ### Administrator tools
 
-- **Manage access** lists viewers and requests. Approve or deny requests, grant or revoke viewer access and review catalog counts. **Refetch from Drive** starts another sync. **Delete deleted metadata** permanently removes database records already marked deleted and leaves Drive files alone.
-- **Website activity** shows individual visits and visible time. The client sends a heartbeat every 10 seconds and refreshes the visible activity panel every five seconds. A session without an end time appears online if its last pulse was within 25 seconds.
+- **Manage access** lists viewers and requests. Approve or deny requests, grant or revoke viewer access and review catalog counts. **Refetch from Drive** starts or resumes a sync. **Delete deleted metadata** permanently removes database records already marked deleted and leaves Drive files alone.
+- **Website activity** shows individual visits and visible time. The client sends a heartbeat every 30 seconds while visible. The latest activity page refreshes every 15 seconds while visible. Older pages stay still. A session without an end time appears online if its last pulse was within 75 seconds.
 - Upload notices appear in the gallery for administrators. Gmail is used for access requests. A missing email does not establish that a request failed.
 
 ### Playback and access checks
@@ -211,7 +264,7 @@ Online playback streams originals with byte-range support. If a photo cannot be 
 
 | Symptom | What to check |
 | --- | --- |
-| Empty or stale timeline | Run **Menu → Refresh**. Check the root folder ID, service-account sharing, active migrations and Worker logs. A failed refresh can leave the saved catalog visible. |
+| Empty or stale timeline | Run **Menu → Refresh album**. Check the root folder ID, service-account sharing, active migrations and Worker logs. A failed refresh can leave the saved catalog visible. |
 | Google rejects the redirect | Match the exact scheme, hostname, port and `/auth/callback` path to the OAuth web client. |
 | Upload succeeds but media is missing | Check that the destination is under the scanned root and readable by the service account, then refresh. |
 | Request email never arrives | Check **Manage access** first, then the Gmail sender credentials and Worker logs. |

@@ -7,7 +7,8 @@ const assert = require("node:assert/strict");
 const image = readFileSync("public/icon-192.png");
 const types = {".html":"text/html",".js":"text/javascript",".css":"text/css",".webmanifest":"application/manifest+json",".png":"image/png",".ico":"image/x-icon"};
 let signedIn = true;
-let video;
+// A synthetic moving dot avoids depending on the host's real-time canvas encoder.
+const video = readFileSync("test-support/moving-dot.webm");
 const server = createServer((req,res) => {
   const path = new URL(req.url, "http://localhost").pathname;
   const send = (type, data) => res.writeHead(200, {"content-type":type}).end(data);
@@ -23,6 +24,9 @@ const server = createServer((req,res) => {
     });
   }
   if (path === "/api/media/movie") return send("video/webm", video);
+  if (path === "/api/media/second" && req.headers["x-offline-account"]) {
+    return send("image/png", Buffer.concat([image, Buffer.alloc(5 * 1024 * 1024, 123)]));
+  }
   if (path === "/api/media/first" && req.headers["x-offline-account"]) {
     return setTimeout(() => send("image/png", image), 500);
   }
@@ -35,13 +39,173 @@ const server = createServer((req,res) => {
   res.writeHead(404).end();
 });
 
+async function checkScaling(browser, origin) {
+  const phone = await browser.newPage({ viewport:{width:320,height:640}, isMobile:true, hasTouch:true, serviceWorkers:"block" });
+  phone.setDefaultTimeout(12000);
+  const session = await phone.context().newCDPSession(phone);
+  await session.send("Emulation.setCPUThrottlingRate", {rate:4});
+  await phone.addInitScript(() => {
+    Object.defineProperty(navigator, "deviceMemory", {value:2});
+    Object.defineProperty(navigator, "hardwareConcurrency", {value:2});
+    Object.defineProperty(navigator, "standalone", {value:true});
+  });
+  let active = 0, peak = 0;
+  await phone.route("**/api/thumbnail/**", async route => {
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    active--;
+    await route.fulfill({body:image,contentType:"image/png"});
+  });
+  await phone.route("**/api/photos?*", route => {
+    const params = new URL(route.request().url()).searchParams;
+    const limit = Number(params.get("limit"));
+    const start = Number(params.get("cursor") || 0) || (Number(params.get("page") || 1)-1)*limit;
+    return route.fulfill({json:{
+      summary:{total:100000,matched:100000,months:["2025-05"]},
+      page:{size:limit,offset:params.has("page") ? start : undefined,older:String(start+limit),newer:start ? String(start-limit) : null},
+      photos:Array.from({length:limit},(_,i) => ({
+        id:String(i+start),name:"Sample " + (i+start), mimeType:i%2 ? "video/webm" : "image/png",
+        width:4000,height:3000,modifiedTime:"2025-05-01T12:00:00Z"
+      }))
+    }});
+  });
+  try {
+    await phone.goto(origin);
+    await phone.waitForFunction(() => document.querySelectorAll(".photo-thumbnail[src]").length >= 4);
+    assert.equal(await phone.locator(".photo-card").count(),48);
+    assert.equal(await phone.locator("video").count(),0);
+    assert.ok(peak > 0 && peak <= 2, "Peak thumbnail requests: " + peak);
+    await phone.locator(".photo").first().tap();
+    await phone.waitForSelector('.lightbox img[src*="preview=lite"]');
+    assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await phone.tap("#load-original");
+    await phone.waitForSelector('.lightbox img[src="/api/media/0"]');
+    await phone.tap("#close-lightbox");
+    await phone.locator('[data-direction="older"]').first().tap();
+    await phone.waitForSelector('[data-photo-id="48"]');
+    const picker = phone.locator(".page-picker").first();
+    assert.match(await picker.innerText(),/Page 2 of 2084/);
+    await picker.tap();
+    await phone.tap('[data-page="5"]');
+    await phone.waitForSelector('[data-photo-id="192"]');
+    await picker.tap();
+    await phone.fill(".gallery-pages input","21");
+    await phone.tap('.gallery-pages button[type="submit"]');
+    await phone.waitForSelector('[data-photo-id="960"]');
+    assert.match(await picker.innerText(),/Page 21 of 2084/);
+    await phone.tap("#gallery-menu");
+    await phone.selectOption('[data-setting="performance"]',"full");
+    await phone.waitForFunction(() => document.querySelectorAll(".photo-card").length === 160);
+    assert.equal(await phone.locator("video").count(),0);
+    await phone.reload();
+    await phone.waitForSelector(".photo-card");
+    assert.equal(await phone.getAttribute("html","data-performance"),"full");
+    assert.equal(await phone.locator(".photo-card").count(),160);
+    console.log("Passed 100,000-item album with 4x CPU slowdown, Lite previews, paging and manual Full mode");
+  } finally { await phone.close(); }
+}
+
+async function checkRecovery(browser, origin) {
+  const page = await browser.newPage({ serviceWorkers: "block" });
+  page.setDefaultTimeout(6000);
+  let removed = false, starts = 0, chunks = 0, refreshSteps = 0, background = true;
+  await page.route("**/api/refresh", route => {
+    const body = route.request().postDataJSON();
+    if (background) {
+      background = false;
+      assert.equal(body.action, "refetch");
+      return route.fulfill({json:{status:"complete",activeCount:4}});
+    }
+    if (++refreshSteps === 1) {
+      assert.equal(body.afterUpload,true);
+      return route.fulfill({status:409,json:{error:"A refresh is already in progress."}});
+    }
+    if (refreshSteps === 2) return route.fulfill({status:202,json:{status:"pending",job:"one",processed:160}});
+    if (refreshSteps === 3) {
+      assert.equal(body.job,"one");
+      return route.fulfill({json:{status:"complete",activeCount:4}});
+    }
+    return route.fulfill({status:503,json:{error:"Drive took too long to respond."}});
+  });
+  await page.route("**/api/photos**", route => {
+    const params = new URL(route.request().url()).searchParams;
+
+    const older = params.get("cursor") === "next";
+    const ids = older ? (removed ? ["last"] : ["old","last"]) : ["first","second"];
+    return route.fulfill({json:{
+      photos:ids.map(id => ({id,name:id,mimeType:"image/png",favorite:true,modifiedTime:"2025-05-01T12:00:00Z"})),
+      summary:{total:4,matched:removed?3:4,months:["2025-05"]}, pendingFiles:background ? 160 : null,
+      page:older ? {newer:"prev"} : {older:"next"}, refreshFailed:params.has("refresh")
+    }});
+  });
+  await page.route("**/api/features", route => {
+    removed = true;
+    return route.fulfill({json:{favorited:false}});
+  });
+  await page.route("**/api/upload/**", route => {
+    const url = route.request().url();
+    if (url.includes("/start")) {
+      starts++;
+      return route.fulfill({json:{uploadId:"test"}});
+    }
+    if (url.includes("/status")) return route.fulfill({json:{status:"complete"}});
+    chunks++;
+    return route.abort();
+  });
+  await page.goto(origin);
+  await page.waitForSelector('.refresh-feedback:has-text("160 files checked")');
+  await page.click('#retry-refresh:text("Finish now")');
+  await page.waitForSelector('.refresh-feedback',{state:"hidden"});
+  await page.click('[data-media-filter="favorite"]');
+  await page.locator('[data-direction="older"]').first().click();
+  await page.hover('[data-photo-id="old"] .photo');
+  await page.click('[data-photo-id="old"] .card-favorite');
+  await page.waitForSelector('[data-photo-id="old"]',{state:"detached"});
+  assert.equal(await page.locator('[data-photo-id="last"]').count(),1);
+  await page.click("#upload-media");
+  await page.setInputFiles("#drive-upload-file", {name:"test.png", mimeType:"image/png", buffer:image});
+  await page.click("#drive-upload-form button");
+  await page.waitForSelector('#drive-upload-form button:text("Retry")');
+  await page.click("#drive-upload-form button");
+  await page.waitForSelector('.refresh-feedback:has-text("already in progress")');
+  await page.click("#retry-refresh");
+  await page.waitForSelector('.gallery-status-toast:text("Album refreshed")');
+  assert.equal(refreshSteps,3);
+  assert.equal(starts,1);
+  assert.equal(chunks,1);
+  await page.click("#upload-media");
+  await page.setInputFiles("#drive-upload-file", {name:"test.png", mimeType:"image/png", buffer:image});
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route("**/api/upload/chunk**", async route => { await held; await route.abort(); });
+  const sending = page.waitForRequest("**/api/upload/chunk**");
+  await page.click("#drive-upload-form button");
+  await sending;
+  await page.click("#close-upload");
+  release();
+  await page.waitForSelector('#drive-upload-form button:text("Resume")');
+  await page.click("#close-upload");
+
+  await page.click("#gallery-menu");
+  await page.click("#refresh");
+  await page.waitForSelector('.refresh-feedback:has-text("too long")');
+  assert.equal(await page.locator("#gallery-content").count(),1);
+  await page.close();
+  console.log("Passed favorites pagination, upload pause, retry and refresh reporting.");
+}
+
 async function check() {
   await new Promise(resolve => server.listen(0,"127.0.0.1",resolve));
+  if (process.argv.includes("--compat")) {
+    return require("./compat.cjs")("http://127.0.0.1:" + server.address().port);
+  }
   const browser = await chromium.launch({channel:"msedge",headless:true});
   try {
     const context = await browser.newContext({viewport:{width:360,height:720}});
     await context.addInitScript(() => Object.defineProperty(navigator,"standalone",{value:true}));
     const origin = "http://127.0.0.1:"+server.address().port;
+    await checkScaling(browser, origin);
+    await checkRecovery(browser, origin);
     const mobile = await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,
       extraHTTPHeaders:{"x-long-gallery":"yes"}});
     const phone = await mobile.newPage();
@@ -125,26 +289,10 @@ async function check() {
       assert.equal(await page.evaluate(() => scrollY), original);
       assert.equal(await page.evaluate(() => document.querySelector("#app").inert), false);
     };
-    video = Buffer.from(await page.evaluate(async () => {
-      const canvas = document.createElement("canvas");
-      const ctx = canvas.getContext("2d");
-      ctx.fillRect(0,0,300,150);
-      const stream = canvas.captureStream(0);
-      const recorder = new MediaRecorder(stream,{mimeType:"video/webm;codecs=vp8"});
-      const output = new Promise(resolve => recorder.ondataavailable = e => resolve(e.data));
-      recorder.start();
-      for (let i=0;i<12;i++) {
-        ctx.fillStyle = i%2 ? "red" : "blue";
-        ctx.fillRect(0,0,300,150);
-        stream.getVideoTracks()[0].requestFrame();
-        await new Promise(resolve => setTimeout(resolve,100));
-      }
-      recorder.stop();
-      return [...new Uint8Array(await (await output).arrayBuffer())];
-    }));
     for (const id of ["first","movie"]) {
       const cloud = page.locator('[data-photo-id="'+id+'"] .card-offline');
       if (id === "first") {
+        await page.hover('[data-photo-id="first"] .photo');
         await cloud.click();
         assert.equal(await page.locator(".lightbox").count(),0);
         assert.equal(await cloud.getAttribute("data-state"),"busy");
@@ -175,6 +323,7 @@ async function check() {
     await page.waitForSelector(".photo-card");
     assert.equal(await page.locator(".photo-card").count(),2);
     await page.click('[data-photo-id="movie"] .photo');
+    await page.waitForSelector('.lightbox video[src^="blob:"]');
     const bytes = await page.evaluate(async () => {
       const file = await fetch(document.querySelector(".lightbox video").src);
       return [...new Uint8Array(await file.arrayBuffer())];
@@ -190,6 +339,7 @@ async function check() {
     await page.click("#next");
     await checkBack();
     await page.click('[data-photo-id="movie"] .photo');
+    await page.waitForSelector('.lightbox video[src^="blob:"]');
     const movie = await page.locator(".lightbox video").elementHandle();
     await movie.evaluate(v => { v.loop = true; return v.play(); });
     await context.setOffline(false);
@@ -199,6 +349,7 @@ async function check() {
     await page.waitForSelector("#gallery-menu");
     await context.setOffline(true);
     await page.waitForSelector(".brand:text('Saved offline')");
+    await page.hover('[data-photo-id="movie"] .photo');
     await page.click('[data-photo-id="movie"] .card-offline');
     await page.waitForFunction(() => document.querySelectorAll(".photo-card").length === 1);
     await page.click(".photo");
@@ -212,8 +363,10 @@ async function check() {
     assert.equal(await page.locator(".photo-card").count(),3);
     const second = await open();
     const otherCloud = '[data-photo-id="second"] .card-offline';
+    await page.hover('[data-photo-id="second"] .photo');
     await page.click(otherCloud);
     await second.waitForSelector(otherCloud+'[data-state="saved"]');
+    await page.hover('[data-photo-id="second"] .photo');
     await page.click(otherCloud);
     await second.waitForSelector(otherCloud+'[data-state="save"]');
     await second.click("#gallery-menu");
@@ -221,8 +374,10 @@ async function check() {
     await second.click(".photo");
     await second.waitForSelector(".lightbox img");
     const viewing = await second.locator(".lightbox img").elementHandle();
+    await page.hover('[data-photo-id="second"] .photo');
     await page.click(otherCloud);
     await second.waitForSelector('[data-photo-id="second"]', {state:"attached"});
+    await page.hover('[data-photo-id="second"] .photo');
     await page.click(otherCloud);
     await second.waitForSelector('[data-photo-id="second"]', {state:"detached"});
     assert.ok(await viewing.evaluate(image => image.isConnected));

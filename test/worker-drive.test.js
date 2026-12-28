@@ -128,13 +128,18 @@ test("only video cards offer Preview, while both media types open and download",
   const source = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
   const visual = source.slice(source.indexOf('const isVideo = p.mimeType.startsWith("video/")'),
     source.indexOf('<button class="photo-details"'));
-  const render = new Function("p", "escapeHtml", "mediaUrl", "index", "prioritize", visual + "`;");
+  const render = new Function("p", "escapeHtml", "mediaUrl", "index", "prioritize", "offlineView", "allowPreview = true", visual + "`;");
   for (const mimeType of ["image/jpeg", "image/heic", "video/mp4", "video/quicktime"]) {
     const card = render({ id: "sample", name: "sample", mimeType }, String, () => "/media", 0, true);
     assert.equal(card.includes("hover-preview-button"), mimeType.startsWith("video/"));
     assert.equal(card.includes("hover-player-popup"), mimeType.startsWith("video/"));
     assert.match(card, /<button class="photo" data-index="0" aria-label="Open sample"/);
     assert.match(card, /<a class="card-download"/);
+    assert.match(card, /class="card-favorite"[^>]*aria-pressed="false"/);
+    const saved = { id: "sample", name: "sample", mimeType, favorite: true };
+    assert.match(render(saved, String, String, 0, true, false), /class="card-favorite"[^>]*aria-pressed="true"/);
+    assert.doesNotMatch(render(saved, String, String, 0, true, false, false), /<video|hover-preview-button/);
+    assert.doesNotMatch(render(saved, String, String, 0, true, true), /card-favorite/);
   }
 });
 
@@ -219,6 +224,7 @@ test("large previews resize the Drive link without changing its token", async ()
   const { largePreviewLink } = await import("../src/worker.js");
   const base = "https://lh3.googleusercontent.com/drive-storage/abc";
   for (const suffix of ["=s220", "=w220-h160", ""]) {
+    assert.equal(largePreviewLink(base + suffix, false, true), base + "=s1280");
     assert.equal(largePreviewLink(base + suffix, true), base + "=s0");
     assert.equal(largePreviewLink(base + suffix + "?key=abc"), base + "=s2560?key=abc");
   }

@@ -15,7 +15,17 @@ export function localD1(db) {
       };
       return { bind, ...bind() };
     },
-    batch: statements => statements.map(statement => statement.all())
+    batch(statements) {
+      db.exec("SAVEPOINT d1_batch");
+      try {
+        const results = statements.map(statement => statement.all());
+        db.exec("RELEASE d1_batch");
+        return results;
+      } catch (error) {
+        db.exec("ROLLBACK TO d1_batch; RELEASE d1_batch");
+        throw error;
+      }
+    }
   };
 }
 

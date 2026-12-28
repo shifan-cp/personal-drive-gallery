@@ -1,6 +1,7 @@
-import { validateUploadBatch } from "./upload-validation.js";
+import { profile, settings, setupExperience } from "./experience.js";
+import { showUploadPanel, closeUpload } from "./upload-panel.js";
 import { watchThumbnails, clearThumbnails } from "./thumbnails.js";
-import { setOfflineAccount, savedFiles, savedKeys, saveOriginal, removeSaved, onSavedChange, onAccountChange, notifyAccountChange } from "./offline.js";
+import { setOfflineAccount, savedBlob, savedFiles, savedKeys, saveOriginal, removeSaved, onSavedChange, onAccountChange, notifyAccountChange } from "./offline.js";
 
 import {
   formatFileSize,
@@ -14,6 +15,10 @@ let stopThumbnails = () => {};
 
 const app = document.querySelector("#app");
 const installed = matchMedia("(display-mode: standalone), (display-mode: minimal-ui)").matches || navigator.standalone;
+setupExperience(() => {
+  if (offlineView) showSavedPage(0);
+  else if (galleryUser) browsePage();
+});
 let offlineView = false;
 let savedIds = new Set();
 const pendingSaves = new Map();
@@ -38,6 +43,7 @@ function localUrl(blob) {
 }
 
 async function showSaved() {
+  stopRefresh();
   returnOnline = false;
   lastViewed = null;
   cancelSaves();
@@ -47,8 +53,10 @@ async function showSaved() {
   stopThumbnails();
   closeActivePreview?.();
   document.querySelector("#close-lightbox")?.click();
+  closeUpload();
   document.querySelectorAll(".admin-overlay").forEach(panel => panel.remove());
   releaseSavedUrls();
+  savedIndex = [];
   galleryUser = null;
   endWebsiteVisit();
   visiblePhotos = photos = [];
@@ -58,9 +66,11 @@ async function showSaved() {
     <div class="brand-lockup"><span class="brand-mark" aria-hidden="true"></span>
       <div class="brand">Saved offline</div></div>
     <button class="btn" id="reconnect">Back to gallery</button></header>
+    <details class="saved-settings"><summary>Display settings</summary>${settings()}</details>
     <p class="subtle" id="moment-count">Opening saved files…</p>
     <p class="subtle">These copies are available to anyone using this app on this device. Signing out clears them.</p>
-    <div id="gallery-content"></div></main>`;
+    ${pageControls()}
+    <div id="gallery-content" class="${showDetails ? "with-details" : ""}"></div>${pageControls()}</main>`;
   document.querySelector("#reconnect").onclick = () => {
     if (!navigator.onLine) showGalleryToast("Connect to the internet to open the full gallery.");
     else location.reload();
@@ -69,6 +79,19 @@ async function showSaved() {
 }
 
 let savedRead = 0;
+let savedIndex = [];
+function showSavedPage(start) {
+  releaseSavedUrls();
+  const size = profile.limit;
+  const last = Math.max(0, Math.ceil(savedIndex.length / size) - 1) * size;
+  pageStart = start < 0 ? last : start > last ? 0 : start;
+  visiblePhotos = photos = savedIndex.slice(pageStart, pageStart + size);
+  page = { newer: pageStart > 0, older: pageStart < last };
+  renderTimelineContent();
+  if (!photos.length) document.querySelector("#gallery-content").innerHTML =
+    '<div class="empty">No offline files yet. When connected, open a photo or video and tap Offline to save it here.</div>';
+}
+
 async function refreshSaved() {
   const read = ++savedRead;
   const revision = offlineRevision;
@@ -79,42 +102,31 @@ async function refreshSaved() {
     if (revision !== offlineRevision || read !== savedRead) return;
     document.querySelector("#close-lightbox")?.click();
     releaseSavedUrls();
+    savedIndex = [];
     visiblePhotos = photos = [];
     document.querySelector("#gallery-content").replaceChildren();
     document.querySelector("#moment-count").textContent = "Could not open device storage.";
     return;
   }
   if (revision !== offlineRevision || read !== savedRead) return;
-  const previous = new Map(photos.map(item => [item.id, item]));
   const current = document.querySelector(".lightbox") && visiblePhotos[currentIndex];
-  photos = sortPhotosByMediaDate(rows).map(({ original, preview, ...item }) => {
-    const existing = previous.get(item.id);
-    if (existing && existing.owner === item.owner && existing.modifiedTime === item.modifiedTime) {
-      previous.delete(item.id);
-      return existing;
-    }
-    return { ...item, localOriginal: localUrl(original), localPreview: preview && localUrl(preview) };
-  });
+  savedIndex = sortPhotosByMediaDate(rows);
+  savedIds = new Set(rows.map(item => item.id));
+  library = { matched: rows.length, total: rows.length, months: [] };
+  let start = Math.min(pageStart, Math.max(0, rows.length - 1));
   if (current) {
-    const index = photos.indexOf(current);
+    const index = savedIndex.findIndex(item => item.id === current.id &&
+      item.owner === current.owner && item.modifiedTime === current.modifiedTime);
     if (index < 0) document.querySelector("#close-lightbox")?.click();
     else {
-      currentIndex = index;
-      document.querySelector(".lightbox-top > span").textContent = `${index + 1} of ${photos.length}`;
+      start = index;
+      currentIndex = index % profile.limit;
+      document.querySelector(".lightbox-top > span").textContent = `${index + 1} of ${rows.length}`;
     }
   }
-  visiblePhotos = photos;
-  for (const item of previous.values()) {
-    for (const url of [item.localOriginal, item.localPreview]) {
-      if (localUrls.delete(url)) URL.revokeObjectURL(url);
-    }
-  }
-  savedIds = new Set(photos.map(item => item.id));
-  library = { matched: photos.length, total: photos.length, months: [] };
-  renderTimelineContent();
-  if (!photos.length) document.querySelector("#gallery-content").innerHTML =
-    '<div class="empty">No offline files yet. When connected, open a photo or video and tap Offline to save it here.</div>';
+  showSavedPage(start - start % profile.limit);
 }
+
 const SYNC_PERIOD_MS = 2 * 60 * 60 * 1000;
 const IST_OFFSET_MS = 330 * 60 * 1000;
 const SYNC_GRACE_MS = 60 * 1000;
@@ -129,6 +141,7 @@ let galleryRequest = null;
 let library = { total: 0, matched: 0, months: [], sizeBytes: 0 };
 let page = { newer: null, older: null };
 let pageStart = 0;
+let currentRequest = {};
 let displayedFilters = null;
 let lastGalleryLoadAt = 0;
 let galleryRefreshError = "";
@@ -186,7 +199,7 @@ async function startWebsiteVisit() {
     visibleMilliseconds = 0;
     lastVisitTick = document.hidden ? null : performance.now();
     if (!galleryUser) return endWebsiteVisit();
-    analyticsHeartbeat = setInterval(pulseWebsiteVisit, 10000);
+    analyticsHeartbeat = setInterval(pulseWebsiteVisit, 30000);
   } catch (error) {
     console.warn("Could not start website activity tracking", error);
   } finally {
@@ -229,11 +242,13 @@ async function api(path, options = {}) {
   return response.json();
 }
 function renderLogin(message = "", showAccessRequest = false, clearSaved = true) {
+  stopRefresh();
   returnOnline = false;
   lastViewed = null;
   cancelSaves();
   ++offlineRevision;
   offlineView = false;
+  savedIndex = [];
   releaseSavedUrls();
   if (clearSaved) setOfflineAccount(null).catch(() => {});
   savedIds.clear();
@@ -244,6 +259,7 @@ function renderLogin(message = "", showAccessRequest = false, clearSaved = true)
   clearInterval(analyticsHeartbeat);
   analyticsHeartbeat = analyticsSessionId = null;
   document.querySelector("#close-lightbox")?.click();
+  closeUpload();
   document.querySelectorAll(".admin-overlay").forEach(overlay => overlay.remove());
   closeActivePreview?.();
   photos = [];
@@ -266,8 +282,38 @@ function renderLogin(message = "", showAccessRequest = false, clearSaved = true)
             <span class="brand-mark" aria-hidden="true"></span>
             <span class="brand">Little Moments</span>
           </div>
-          <h1>Your private<br />family album</h1>
-          <p class="login-intro">Little Moments brings your family’s photos and videos together in one shared album on Google Drive. Add your own pictures or catch up on what everyone else has shared.</p>
+          <svg class="album-art" viewBox="0 0 500 560" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+            <defs>
+              <linearGradient id="sky" x2="0" y2="1">
+                <stop stop-color="#6665a3"/><stop offset=".28" stop-color="#e9a2a4"/><stop offset=".50" stop-color="#ffd48d"/><stop offset=".68" stop-color="#e88772"/><stop offset="1" stop-color="#595785"/>
+              </linearGradient>
+              <linearGradient id="haze" x2="0" y2="1"><stop stop-color="#fff4be"/><stop offset="1" stop-color="#ffe492"/></linearGradient>
+              <linearGradient id="shade" x2="0" y2="1"><stop stop-color="#252343" stop-opacity="0"/><stop offset="1" stop-color="#1c1b39"/></linearGradient>
+              <path id="pine" d="M0 0l-6 21 3-1-8 18 5-2-9 20 12-3v9h6v-9l12 3-9-20 5 2-8-18 3 1z"/>
+            </defs>
+            <path fill="url(#sky)" d="M0 0h500v560H0z"/>
+            <circle cx="309" cy="212" r="65" fill="#ffd6a3" opacity=".23"/>
+            <circle cx="309" cy="212" r="53" fill="url(#haze)"/>
+            <g fill="#ffe2bf" opacity=".5">
+              <path d="M-8 139q18-7 38-5 24-27 55-4 30-2 40 8l54 4H-8Z"/>
+              <path d="M361 175l60-8q19-19 40-10 20-19 50-10v29zM66 181l62-5 54 5z"/>
+            </g>
+            <path fill="#dd857f" d="M0 209l81-33 27 8 64 42 46 10 59-17 47 16 40-7 90-49 46-3v132H0Z"/>
+            <path fill="#af667c" d="M0 214l48-12 83 38 72 16 40 21 56-18 70-15 93-45 38 7v100H0Z"/>
+            <path fill="#765580" d="M0 224q105 27 188 55l68 16-43 7H0zM500 217l-71 15-65 40-87 20 51 5h172z"/>
+            <path fill="#524978" d="M0 238l80 46 124 27H0zM500 260l-67 18-41 20-57 7 165 5z"/>
+            <path d="M269 302h63m-47 6h37m-65 6h72m-48 8h26m-30 8h79m-100 6h46m-24 10h48m-91 10h84" stroke="#ffe6ac" stroke-width="3" stroke-linecap="round" opacity=".7"/>
+            <path fill="#37375f" d="M0 304q112 8 217 68L500 503v57H0zM500 319l-62 17-159 59-129 105 350 22z"/>
+            <g fill="#37375f">
+              ${Array.from({length:32},(_,i) => `<use href="#pine" transform="translate(${i*6} ${318+i*1.6}) scale(${.32+((i*17)%11)/17}) translate(0 -60)"/>`).join("")}
+              ${Array.from({length:25},(_,i) => `<use href="#pine" transform="translate(${500-i*6} ${321+i*2.1}) scale(${.25+((i*7)%11)/13}) translate(0 -60)"/>`).join("")}
+            </g>
+            <path fill="#252446" d="M0 347q113 3 196 65l99 10 205-68v206H0z"/>
+            <path fill="url(#shade)" d="M0 310h500v250H0z"/>
+            <path d="M157 148q9-3 15 5 3-10 14-11m12-18q6-2 11 4 4-7 10-7m-2 37q5-1 8 3 2-5 8-6" fill="none" stroke="#544363" stroke-width="2.4" stroke-linecap="round"/>
+          </svg>
+          <h1>Your family album</h1>
+          <p class="login-intro">One private place for the photos and videos you share with family.</p>
         </div>
         <section class="login-card">
           ${showAccessRequest ? `
@@ -277,9 +323,16 @@ function renderLogin(message = "", showAccessRequest = false, clearSaved = true)
               ? "Your request is awaiting review. Once approved, sign in again with the same Google account."
               : `Signed in as ${escapeHtml(requestedEmail)}. Request approval from the administrators.`}</p>
           ` : `
-            <h2>Sign in</h2>
-            <p class="login-hint">Use your approved Gmail account. If you’re new here, continue with Google to request access from an album administrator.</p>
-            <a class="primary google-signin" href="/auth/google">Continue with Google <span aria-hidden="true">→</span></a>
+            <h2>Welcome</h2>
+            <p class="login-hint">Sign in with your Gmail account to open your album or request access.</p>
+            <a class="primary google-signin" href="/auth/google">
+              <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="#4285f4" d="M23.5 12.3q0-1.2-.22-2.3H12v4.5h6.47a5.5 5.5 0 0 1-2.4 3.5v3h3.9q3.53-3.25 3.53-8.7"/>
+                <path fill="#34a853" d="M12 24q4.85 0 7.97-3l-3.9-3c-3.8 2.5-9 1-10.65-3.7H1.3v3A12 12 0 0 0 12 24"/>
+                <path fill="#fbbc05" d="M5.42 14.3a7.4 7.4 0 0 1 0-4.6v-3H1.3a12 12 0 0 0 0 10.6z"/>
+                <path fill="#ea4335" d="M12 4.8q2.8 0 4.65 1.8l3.48-3.4A12 12 0 0 0 1.3 6.7l4.12 3A7 7 0 0 1 12 4.8"/>
+              </svg>Continue with Google
+            </a>
           `}
           ${showAccessRequest && !requestSent ? `
             <form class="access-request-form" id="access-request-form">
@@ -292,24 +345,8 @@ function renderLogin(message = "", showAccessRequest = false, clearSaved = true)
             <a class="back-signin" href="/">Back to sign in</a>
           ` : ""}
           <div class="status" role="alert">${escapeHtml(message)}</div>
-          <button class="btn" type="button" data-install>Install App</button>
-        </section>
-        <section class="album-features" aria-label="Album features">
-          <div>
-            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18M7 14h2m3 0h2m-7 3h2"/></svg>
-            <h2>Browse the timeline</h2>
-            <p>Jump to a month or year, filter photos and videos, and mark your favorites to find them again.</p>
-          </div>
-          <div>
-            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M3 14v4a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-4"/></svg>
-            <h2>Share with family</h2>
-            <p>Upload photos and videos from your phone or computer. Download the originals whenever you want a copy.</p>
-          </div>
-          <div>
-            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="3"/><path d="m9 11 2 2 4-5m-4 10h2"/></svg>
-            <h2>View offline</h2>
-            <p>In the installed app, tap <strong>Offline</strong> on a photo or video to save it on this device. Signing out clears saved copies.</p>
-          </div>
+          <button class="btn" type="button" data-install>${icon("offline")} Install app</button>
+          ${settings(false)}
         </section>
       </section>
     </main>`;
@@ -355,9 +392,9 @@ function monthLabel(key) {
   const [year, month] = key.split("-").map(Number);
   return formatTimelineDate(new Date(Date.UTC(year, month - 1, 15, 12)), { month:"long", year:"numeric" });
 }
-function dateLabel(value) {
+function dateLabel(value, includeYear = true) {
   if (!value) return "Date unknown";
-  return formatTimelineDate(value, { weekday:"short", month:"short", day:"numeric", year:"numeric" });
+  return formatTimelineDate(value, { weekday:"long", month:"short", day:"numeric", year:includeYear ? "numeric" : undefined });
 }
 function dateTimeLabel(value) {
   if (!value) return "Time unknown";
@@ -396,49 +433,52 @@ function mediaUrl(photo, thumbnail = false, download = false) {
   const version = download ? "?download=1" : thumbnail && photo.modifiedTime ? `?v=${encodeURIComponent(photo.modifiedTime)}` : "";
   return `/api/${thumbnail ? "thumbnail" : "media"}/${encodeURIComponent(photo.id)}${version}`;
 }
-function dateFilterMarkup() {
-  const months = [...library.months];
-  const years = [...new Set(months.map(month => month.slice(0, 4)))];
-  // A capture-date correction can move the last item out of the selected period.
-  // Keep the active query visible even when its result is now empty.
-  for (const [type, options] of [["month", months], ["year", years]]) {
-    const selected = dateFilterValues[type];
-    if (!selected || options.includes(selected)) continue;
-    if (type === dateFilterType) options.unshift(selected);
-    else dateFilterValues[type] = "";
-  }
+const symbols = {
+  all: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+  photo: "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2Z M3 16l5-5 4 4 3-3 6 6 M16 8h.1",
+  video: "M5 5h9q2 0 2 2v10q0 2-2 2H5q-2 0-2-2V7q0-2 2-2Z M16 10l6-4v12l-6-4",
+  favorite: "M12 21 3.5 12.5C-2 6.5 6 0 12 6c6-6 14 0.5 8.5 6.5Z",
+  date: "M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2Z M7 3v4m10-4v4M3 10h18M7 14h2m4 0h2m-8 3h2",
+  details: "M3 4h6v6H3z M3 14h6v6H3z M13 5h8m-8 4h5m-5 6h8m-8 4h5",
+  upload: "M12 16V3m-5 5 5-5 5 5M3 15v3a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-3",
+  down: "m6 9 6 6 6-6",
+  refresh: "M20 10a8 8 0 1 0 0 5M20 4v6h-6",
+  offline: "M7 18a5 5 0 0 1-1-10 7 7 0 0 1 13 2 4 4 0 0 1-1 8 M12 11v10m-3-3 3 3 3-3",
+  up: "M12 20V4m-7 7 7-7 7 7",
+  check: "M4 12l5 5L20 6"
+};
+function icon(name) {
+  return `<svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="${symbols[name]}"/></svg>`;
+}
+const collections = { all: "All", photo: "Photos", video: "Videos", favorite: "Favorites" };
+let showDetails = false;
+try { showDetails = localStorage.getItem("gallery-details") === "true"; } catch {}
 
-  return `<div class="date-filter" role="group" aria-label="Filter by date">
-    <label for="date-filter-type">Filter by</label>
-    <select id="date-filter-type">
-      <option value="all"${dateFilterType === "all" ? " selected" : ""}>All dates</option>
-      <option value="month"${dateFilterType === "month" ? " selected" : ""}>Month</option>
-      <option value="year"${dateFilterType === "year" ? " selected" : ""}>Year</option>
-    </select>
-    <label class="date-filter-control" for="date-filter-month"${dateFilterType === "month" ? "" : " hidden"}>
-      <span>Month</span>
-      <select id="date-filter-month">
-        <option value="">Choose month</option>
-        ${months.map(month => `<option value="${escapeHtml(month)}"${dateFilterValues.month === month ? " selected" : ""}>${escapeHtml(monthLabel(month))}</option>`).join("")}
-      </select>
-    </label>
-    <label class="date-filter-control" for="date-filter-year"${dateFilterType === "year" ? "" : " hidden"}>
-      <span>Year</span>
-      <select id="date-filter-year">
-        <option value="">Choose year</option>
-        ${years.map(year => `<option value="${escapeHtml(year)}"${dateFilterValues.year === year ? " selected" : ""}>${escapeHtml(year)}</option>`).join("")}
-      </select>
-    </label>
-  </div>`;
+function dateFilterMarkup() {
+  const selected = dateFilterValues[dateFilterType] || "";
+  const months = [...library.months];
+  if (selected.length === 7 && !months.includes(selected)) months.unshift(selected);
+  const years = [...new Set(months.map(month => month.slice(0,4)))];
+  if (selected.length === 4 && !years.includes(selected)) years.unshift(selected);
+  const option = (value, label) =>
+    `<option value="${escapeHtml(value)}"${selected === value ? " selected" : ""}>${escapeHtml(label)}</option>`;
+  return `<label class="date-filter">${icon("date")}
+    <select id="album-date" aria-label="Filter by year or month" data-filtered="${!!selected}">
+      ${option("", "All dates")}
+      ${years.map(year => `<optgroup label="${escapeHtml(year)}">
+        ${option(year, "All of " + year)}
+        ${months.filter(month => month.startsWith(year)).map(month => option(month, monthLabel(month))).join("")}
+      </optgroup>`).join("")}
+    </select>${icon("down")}
+  </label>`;
 }
 function mediaFilterMarkup() {
-  return `<div class="media-filter" role="group" aria-label="Filter by media type">
-    <button class="media-filter-option" type="button" data-media-filter="all"${mediaFilterType === "all" ? ' aria-pressed="true"' : ' aria-pressed="false"'}>All</button>
-    <button class="media-filter-option" type="button" data-media-filter="photo"${mediaFilterType === "photo" ? ' aria-pressed="true"' : ' aria-pressed="false"'}>Photos</button>
-    <button class="media-filter-option" type="button" data-media-filter="video"${mediaFilterType === "video" ? ' aria-pressed="true"' : ' aria-pressed="false"'}>Video</button>
-    <button class="media-filter-option" type="button" data-media-filter="favorite"${mediaFilterType === "favorite" ? ' aria-pressed="true"' : ' aria-pressed="false"'}>Favorites</button>
-  </div>`;
+  return `<nav class="media-filter" aria-label="Browse album">
+    ${Object.entries(collections).map(([type, label]) => `<button class="media-filter-option" type="button"
+      data-media-filter="${type}" aria-pressed="${mediaFilterType === type}">${icon(type)}${label}</button>`).join("")}
+  </nav>`;
 }
+
 let closeActivePreview = null;
 document.addEventListener("click", () => closeActivePreview?.());
 document.addEventListener("keydown", event => {
@@ -473,7 +513,7 @@ function dateGroup(level, key, label, count, content) {
   return `<section class="${month ? "month" : "day-group"}">
     <${heading}><button class="date-toggle" type="button" aria-expanded="${expanded}" aria-controls="${id}">
       <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      ${escapeHtml(label)} <span class="date-count" title="Items on this page">${count.toLocaleString()}</span>
+      ${escapeHtml(label)} <span class="date-count" title="Items on this page">${count.toLocaleString()}${month ? "" : count === 1 ? " item" : " items"}</span>
     </button></${heading}>
     <div id="${id}" class="date-content"${expanded ? "" : " hidden"}>${content}</div>
   </section>`;
@@ -517,6 +557,9 @@ function bindOfflineControl(button, photo) {
 
 async function toggleOffline(photo) {
   if (pendingSaves.has(photo.id)) return;
+  if (profile.name === "Lite" && pendingSaves.size && !savedIds.has(photo.id)) {
+    return showGalleryToast("Wait for the current offline save to finish.");
+  }
   const transfer = new AbortController();
   pendingSaves.set(photo.id, transfer);
   refreshOfflineControls(photo.id);
@@ -546,6 +589,7 @@ async function toggleOffline(photo) {
 function renderTimelineContent() {
   stopThumbnails();
   closeActivePreview?.();
+  const allowPreview = !offlineView && profile.name !== "Lite" && matchMedia("(hover: hover) and (pointer: fine)").matches;
   const filteredPhotos = photos;
   const photoIndexById = new Map(filteredPhotos.map((photo, index) => [photo.id, index]));
   const groups = groupByMonth(filteredPhotos);
@@ -562,16 +606,20 @@ function renderTimelineContent() {
           const index = photoIndexById.get(p.id);
           const prioritize = thumbnailIndex++ < 4;
           const isVideo = p.mimeType.startsWith("video/");
-          return `<div class="photo-card${isVideo ? " has-hover-player" : ""}" data-photo-id="${escapeHtml(p.id)}">
+          const seconds = Math.round(Number(p.durationMillis) / 1000);
+          const duration = seconds > 0 ? Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2,"0") : "Video";
+          return `<div class="photo-card${allowPreview && isVideo ? " has-hover-player" : ""}" data-photo-id="${escapeHtml(p.id)}">
             <div class="photo-visual">
               <button class="photo" data-index="${index}" aria-label="Open ${escapeHtml(p.name)}">
                 <span class="thumb-wrap">
-                  <img class="photo-thumbnail" data-src="${mediaUrl(p, true)}" alt="" decoding="async" fetchpriority="${prioritize ? "high" : "auto"}" />
+                  <img class="photo-thumbnail" data-src="${offlineView ? "" : mediaUrl(p, true)}" alt="" decoding="async" fetchpriority="${prioritize ? "high" : "auto"}" />
+                  ${isVideo ? `<span class="video-label">▶ ${duration}</span>` : ""}
                 </span>
               </button>
-              ${isVideo ? `<button class="hover-preview-button" type="button" aria-label="Preview ${escapeHtml(p.name)}">▶ Preview</button>
+              ${allowPreview && isVideo ? `<button class="hover-preview-button" type="button" aria-label="Preview ${escapeHtml(p.name)}">▶ Preview</button>
                 <span class="hover-player-popup"><button class="hover-player-close" type="button" aria-label="Close preview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg></button><video class="hover-video-preview" data-src="${mediaUrl(p)}" playsinline preload="none" data-width="${p.width || 0}" data-height="${p.height || 0}"></video><a class="hover-player-download" href="${mediaUrl(p, false, true)}" download="${escapeHtml(p.name)}" aria-label="Download ${escapeHtml(p.name)}">Download</a></span>` : ""}
-              <a class="card-download" href="${mediaUrl(p, false, true)}" download="${escapeHtml(p.name)}" aria-label="Download ${escapeHtml(p.name)}" title="Download"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11m0 0 4-4m-4 4-4-4M5 17v3h14v-3" /></svg></a>
+              ${offlineView ? "" : `<button type="button" class="card-favorite" aria-label="Favorite ${escapeHtml(p.name)}" aria-pressed="${!!p.favorite}" title="Favorite"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21 3.5 12.5C-2 6.5 6 0 12 6c6-6 14 0.5 8.5 6.5Z"/></svg></button>`}
+              ${offlineView ? "" : `<a class="card-download" href="${mediaUrl(p, false, true)}" download="${escapeHtml(p.name)}" aria-label="Download ${escapeHtml(p.name)}" title="Download"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11m0 0 4-4m-4 4-4-4M5 17v3h14v-3" /></svg></a>`}
             </div>
             <button class="photo-details" data-index="${index}" aria-label="Open ${escapeHtml(p.name)}">
               <span class="photo-name">${escapeHtml(p.name)}</span>
@@ -581,7 +629,7 @@ function renderTimelineContent() {
           </div>`;
         }).join("")}</div>`;
       if (day === "unknown") return grid;
-      return dateGroup("day", day, dateLabel(`${day}T12:00:00+05:30`), dayPhotos.length, grid);
+      return dateGroup("day", day, dateLabel(`${day}T12:00:00+05:30`, false), dayPhotos.length, grid);
     }).join("");
     return dateGroup("month", key, monthLabel(key), monthPhotos.length, dayHtml);
   }).join("");
@@ -591,14 +639,41 @@ function renderTimelineContent() {
   galleryContent.innerHTML = filteredPhotos.length
     ? monthsHtml
     : library.total
-      ? '<div class="empty">No photos or videos match these filters.</div>'
-      : '<div class="empty">No images or videos were found in the connected Drive folder.</div>';
+      ? `<div class="empty">${icon(mediaFilterType)}<h2>${mediaFilterType === "favorite" && dateFilterType === "all" ? "No favorites yet" : "No matches"}</h2>
+          <p>${mediaFilterType === "favorite" && dateFilterType === "all" ? "Tap the heart on a photo or video to keep it here." : "Try a different date or media type."}</p>
+          <button class="btn" id="reset-filters">Show all moments</button></div>`
+      : `<div class="empty">${icon("photo")}<h2>Your album is empty</h2><p>Upload a photo or video to get started.</p>
+          <button class="btn" id="first-upload">Choose files</button></div>`;
+  document.querySelector("#first-upload")?.addEventListener("click", () => document.querySelector("#upload-media").click());
+  document.querySelector("#reset-filters")?.addEventListener("click", () => {
+    mediaFilterType = dateFilterType = "all";
+    document.querySelector("#album-date").value = "";
+    document.querySelector("#album-date").dataset.filtered = "false";
+    document.querySelectorAll(".media-filter-option").forEach(button =>
+      button.setAttribute("aria-pressed", String(button.dataset.mediaFilter === "all")));
+    browsePage();
+  });
   if (offlineView) {
+    const loadPoster = async image => {
+      const item = photos[Number(image.closest(".photo").dataset.index)];
+      const poster = await savedBlob(item, true).catch(() => null);
+      if (!image.isConnected) return;
+      if (poster) image.src = localUrl(poster);
+      else image.dispatchEvent(new Event("error"));
+    };
+    const observer = window.IntersectionObserver && new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting || !entry.target.isConnected) continue;
+        observer.unobserve(entry.target);
+        loadPoster(entry.target);
+      }
+    }, { rootMargin: profile.margin + "px" });
     for (const image of galleryContent.querySelectorAll(".photo-thumbnail")) {
-      image.loading = "lazy";
-      image.src = image.dataset.src;
+      if (observer) observer.observe(image);
+      else loadPoster(image);
     }
-  } else stopThumbnails = watchThumbnails(galleryContent, galleryUser.email);
+    stopThumbnails = () => observer?.disconnect();
+  } else stopThumbnails = watchThumbnails(galleryContent, galleryUser.email, profile);
   galleryContent.querySelectorAll(".date-toggle").forEach(button => {
     button.onclick = () => {
       const id = button.getAttribute("aria-controls");
@@ -609,27 +684,66 @@ function renderTimelineContent() {
       else collapsedDates.delete(id);
     };
   });
+  const title = document.querySelector("#collection-title");
+  if (title) title.textContent = mediaFilterType === "all" ? "Timeline" : collections[mediaFilterType];
   const momentCount = document.querySelector("#moment-count");
   if (momentCount) {
     momentCount.textContent = library.matched > photos.length
       ? `${pageStart + 1}–${pageStart + photos.length} of ${library.matched} moments`
       : `${library.matched} ${library.matched === 1 ? "moment" : "moments"}`;
   }
+  if (momentCount && !offlineView && library.sizeBytes != null && library.matched === library.total) {
+    momentCount.textContent += ` · ${formatFileSize(library.sizeBytes)}`;
+  }
   document.querySelectorAll(".gallery-pages").forEach(nav => {
     nav.hidden = !page.newer && !page.older;
-    for (const button of nav.querySelectorAll("button")) {
+    const size = page.size || profile.limit;
+    const total = Math.max(1, Math.ceil(library.matched / size));
+    const current = Math.min(total, Math.floor(pageStart / size) + 1);
+    const picker = nav.querySelector(".page-picker");
+    picker.textContent = `Page ${current} of ${total} ▾`;
+    picker.setAttribute("aria-expanded", "false");
+    const form = nav.querySelector("form");
+    form.hidden = true;
+    const first = Math.max(1, Math.min(current - 2, total - 4));
+    const numbers = Array.from({length: Math.min(total, 5)}, (_, i) => first + i);
+    form.innerHTML = `<div class="page-numbers">${numbers.map(n =>
+      `<button type="button" class="btn" data-page="${n}" aria-label="Page ${n}" ${n === current ? 'aria-current="page"' : ""}>${n}</button>`
+    ).join("")}</div><label>Go to page <input type="number" inputmode="numeric" min="1" max="${total}" required value="${current}"></label>
+      <button class="btn" type="submit">Go</button>`;
+    const input = form.querySelector("input");
+    function toggle(open) {
+      form.hidden = !open;
+      picker.setAttribute("aria-expanded", String(open));
+      if (!open) picker.focus({preventScroll:true});
+    }
+    picker.onclick = () => toggle(form.hidden);
+    form.onkeydown = event => { if (event.key === "Escape") toggle(false); };
+    function jump(n) {
+      toggle(false);
+      if (n === current) return;
+      if (Math.abs(n - current) === 1) browsePage(n < current ? "newer" : "older");
+      else browsePage("", null, false, n);
+    }
+    form.onsubmit = event => { event.preventDefault(); jump(input.valueAsNumber); };
+    for (const button of form.querySelectorAll("[data-page]")) {
+      button.onclick = () => jump(Number(button.dataset.page));
+    }
+    for (const button of nav.querySelectorAll("[data-direction]")) {
       const direction = button.dataset.direction;
       button.disabled = !page[direction];
       button.onclick = () => browsePage(direction);
     }
   });
   galleryContent.querySelectorAll(".photo-card").forEach(card => {
+    const photo = filteredPhotos[photoIndexById.get(card.dataset.photoId)];
+    card.querySelector(".card-favorite")?.addEventListener("click", () => toggleFavorite(photo));
     if (installed) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "card-offline";
       button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path/></svg>';
-      bindOfflineControl(button, filteredPhotos[photoIndexById.get(card.dataset.photoId)]);
+      bindOfflineControl(button, photo);
       card.querySelector(".photo-visual").appendChild(button);
     }
     const preview = card.querySelector(".hover-video-preview");
@@ -748,20 +862,32 @@ function renderUploadNotices() {
 function pageControls() {
   return `<nav class="gallery-pages" aria-label="Gallery pages" hidden>
     <button class="btn" data-direction="newer" type="button">&#8249; Newer</button>
+    <button class="btn page-picker" type="button" aria-expanded="false"></button>
     <button class="btn" data-direction="older" type="button">Older &#8250;</button>
+    <form hidden></form>
   </nav>`;
 }
+
+function dismissAccountMenu(event) {
+  const menu = document.querySelector('#gallery-menu[aria-expanded="true"]');
+  if (menu && !event.target.closest("#gallery-actions, #gallery-menu")) menu.click();
+}
+document.addEventListener("pointerdown", dismissAccountMenu);
+document.addEventListener("focusin", dismissAccountMenu);
 
 function renderTimeline() {
   app.innerHTML = `<main class="shell">
     <header class="topbar">
       <div class="brand-lockup">
         <span class="brand-mark" aria-hidden="true"></span>
-        <div><div class="brand">Little Moments</div><div class="brand-caption">A PRIVATE FAMILY ALBUM</div></div>
+        <div class="brand">Little Moments</div>
       </div>
       <div class="gallery-shortcuts">
-        <button class="btn" id="upload-media">Upload</button>
-        <button class="btn" id="gallery-menu" aria-expanded="false" aria-controls="gallery-actions">Menu</button>
+        ${installed ? `<button class="btn shortcut" id="open-saved" aria-label="Saved offline" title="Saved offline">${icon("offline")}</button>` : ""}
+        <button class="btn" id="upload-media">${icon("upload")} Upload</button>
+        <button class="btn" id="gallery-menu" aria-label="Menu" title="Account and settings" aria-expanded="false" aria-controls="gallery-actions">
+          <span class="avatar">${escapeHtml(Array.from(galleryUser?.name || galleryUser?.email || "?")[0].toUpperCase())}</span>${icon("down")}
+        </button>
       </div>
       <div class="top-actions" id="gallery-actions" hidden>
         <section class="account-profile" aria-label="Your profile">
@@ -772,10 +898,11 @@ function renderTimeline() {
             ${galleryUser?.name ? "" : '<a class="profile-refresh" href="/auth/google">Refresh profile</a> <small>Sign in again with Google</small>'}
           </div>
         </section>
+        ${settings()}
         ${galleryUser?.isAdmin ? `<button class="btn" id="manage-access">Manage access${pendingAccessRequestCount ? ` <span class="request-badge">${pendingAccessRequestCount}</span>` : ""}</button>` : ""}
         ${galleryUser?.isAdmin ? `<button class="btn" id="website-activity">Website activity</button>` : ""}
         ${galleryUser?.isAdmin ? "" : `<button class="btn" id="request-viewer">Request access for someone</button>`}
-        <button class="btn" id="refresh"><span aria-hidden="true">↻</span> Refresh</button>
+        <button class="btn" id="refresh">${icon("refresh")} Refresh album</button>
         <button class="btn" type="button" data-install>Install App</button>
         ${installed ? '<button class="btn" type="button" id="saved-files">Saved offline</button>' : ""}
         <button class="btn" type="button" id="clear-thumbnails">Clear thumbnail cache</button>
@@ -783,32 +910,55 @@ function renderTimeline() {
       </div>
     </header>
     ${galleryUser?.isAdmin ? '<aside id="upload-notices" aria-label="Recent uploads"></aside>' : ""}
-    <section class="album-summary">
-      <h1>Timeline</h1>
-      <span>${library.total.toLocaleString()} items · ${escapeHtml(formatFileSize(library.sizeBytes))}</span>
-    </section>
     <div class="timeline-tools">
-      ${mediaFilterMarkup()}
-      ${dateFilterMarkup()}
-      <p class="subtle" id="moment-count" aria-live="polite"></p>
-      ${pageControls()}
+      <div class="album-summary">
+        <div><h1 id="collection-title">Timeline</h1>
+          <p class="subtle" id="moment-count" aria-live="polite"></p>
+        </div>
+        <div class="view-tools">
+          ${dateFilterMarkup()}
+          <button class="btn" id="toggle-details" aria-label="Show file details" title="Show file details" aria-pressed="${showDetails}">${icon("details")}</button>
+        </div>
+      </div>
+      <div class="browse-bar">
+        ${mediaFilterMarkup()}
+        ${pageControls()}
+      </div>
+      <button class="btn" id="updates-due" hidden>Gallery may have changed. Load newest</button>
     </div>
-    <div id="gallery-content"></div>
+    <div class="refresh-feedback" role="status" hidden>
+      <span></span><button class="btn" type="button" id="retry-refresh">Retry</button>
+    </div>
+    <div id="gallery-content" class="${showDetails ? "with-details" : ""}"></div>
     ${pageControls()}
     <footer class="gallery-footer">
-      ${galleryRefreshError ? `${escapeHtml(galleryRefreshError)} ` : ""}
-      Sorted by capture date and time in India Standard Time; all media types are mixed together.
+      Capture dates shown in IST
+      <button class="btn" id="back-top">${icon("up")} Back to top</button>
     </footer>
   </main>`;
 
+  document.querySelector("#retry-refresh").onclick = () => refreshFromDrive();
+  displayRefresh();
+  document.querySelector("#back-top").onclick = () => window.scrollTo(0, 0);
+  const updates = document.querySelector("#updates-due");
+  updates.hidden = !pageStart || lastGalleryLoadAt >= latestGalleryRefresh(Date.now());
+  updates.onclick = () => loadGallery(true);
   renderUploadNotices();
   const menu = document.querySelector("#gallery-menu");
   const actions = document.querySelector("#gallery-actions");
   function setMenuOpen(open) {
     actions.hidden = !open;
     menu.setAttribute("aria-expanded", String(open));
+    if (open) menu.focus({ preventScroll:true });
   }
   menu.addEventListener("click", () => setMenuOpen(actions.hidden));
+  document.querySelector("#open-saved")?.addEventListener("click", () => document.querySelector("#saved-files").click());
+  actions.addEventListener("click", event => {
+    if (event.target.closest("button")) {
+      setMenuOpen(false);
+      menu.focus();
+    }
+  }, true);
   document.querySelector("#saved-files")?.addEventListener("click", () => {
     if (pendingSaves.size) showGalleryToast("Wait for offline saves to finish before opening saved files.");
     else showSaved();
@@ -824,26 +974,26 @@ function renderTimeline() {
       menu.focus();
     }
   });
-  const filterType = document.querySelector("#date-filter-type");
-  const filterControls = {
-    month: document.querySelector("#date-filter-month"),
-    year: document.querySelector("#date-filter-year")
-  };
-  filterType.addEventListener("change", () => {
-    dateFilterType = filterType.value;
-    for (const [type, control] of Object.entries(filterControls)) {
-      control.closest(".date-filter-control").hidden = type !== dateFilterType;
-    }
+  document.querySelector("#album-date").onchange = event => {
+    const value = event.target.value;
+    event.target.dataset.filtered = String(!!value);
+    dateFilterType = !value ? "all" : value.length === 4 ? "year" : "month";
+    if (value) dateFilterValues[dateFilterType] = value;
     browsePage();
-  });
-  for (const [type, control] of Object.entries(filterControls)) {
-    control.addEventListener("change", () => {
-      dateFilterValues[type] = control.value;
-      browsePage();
-    });
-  }
+  };
+  const details = document.querySelector("#toggle-details");
+  details.onclick = () => {
+    showDetails = !showDetails;
+    details.setAttribute("aria-pressed", String(showDetails));
+    document.querySelector("#gallery-content").classList.toggle("with-details", showDetails);
+    try { localStorage.setItem("gallery-details", String(showDetails)); } catch {}
+  };
   document.querySelectorAll(".media-filter-option").forEach(button => {
     button.addEventListener("click", () => {
+      if (mediaFilterType === button.dataset.mediaFilter) {
+        window.scrollTo(0, 0);
+        return;
+      }
       mediaFilterType = button.dataset.mediaFilter;
       document.querySelectorAll(".media-filter-option").forEach(option => {
         option.setAttribute("aria-pressed", String(option === button));
@@ -852,24 +1002,14 @@ function renderTimeline() {
     });
   });
   renderTimelineContent();
-  document.querySelector("#refresh").addEventListener("click", async event => {
-    const button = event.currentTarget;
-    button.disabled = true;
-    button.textContent = "Refreshing...";
-    try {
-      await loadGallery(true, true);
-    } finally {
-      button.disabled = false;
-      button.innerHTML = '<span aria-hidden="true">&#8635;</span> Refresh';
-    }
-  });
+  document.querySelector("#refresh").onclick = () => refreshFromDrive();
   document.querySelector("#manage-access")?.addEventListener("click", showAdminPanel);
   document.querySelector("#website-activity")?.addEventListener("click", () => {
     setMenuOpen(false);
     showWebsiteActivity();
   });
   document.querySelector("#request-viewer")?.addEventListener("click", showViewerRequestPanel);
-  document.querySelector("#upload-media")?.addEventListener("click", showUploadPanel);
+  document.querySelector("#upload-media")?.addEventListener("click", () => showUploadPanel({ api, refreshFromDrive, showGalleryToast }));
   document.querySelector("#logout").addEventListener("click", async event => {
     const button = event.currentTarget;
     button.disabled = true;
@@ -890,111 +1030,7 @@ function renderTimeline() {
     }
   });
 }
-function showUploadPanel() {
-  const overlay = document.createElement("div");
-  overlay.className = "admin-overlay";
-  overlay.innerHTML = `<section class="admin-panel feature-panel" role="dialog" aria-modal="true" aria-labelledby="upload-title">
-    <header class="admin-heading">
-      <div><p class="eyebrow">GOOGLE DRIVE</p><h2 id="upload-title">Upload media</h2></div>
-      <button class="btn btn-quiet" id="close-upload" type="button" aria-label="Close">Close ✕</button>
-    </header>
-    <form class="invite-form" id="drive-upload-form">
-      <label class="field" for="drive-upload-file">Photos and videos
-        <input id="drive-upload-file" name="file" type="file" accept="image/*,video/*" multiple required />
-      </label>
-      <button class="primary" type="submit">Upload</button>
-    </form>
-    <div class="upload-progress" id="upload-progress" hidden>
-      <progress id="upload-progress-bar" max="100" value="0"></progress>
-      <span id="upload-progress-text">0%</span>
-    </div>
-    <p class="subtle">Select photos and videos totaling up to 1 GB per batch. You can upload more batches anytime.</p>
-  </section>`;
-  document.body.appendChild(overlay);
-  const close = () => overlay.remove();
-  overlay.addEventListener("click", event => { if (event.target === overlay) close(); });
-  overlay.querySelector("#close-upload").addEventListener("click", close);
-  let completed = 0;
-  let pendingUpload = null;
-  overlay.querySelector("#drive-upload-file").addEventListener("change", () => {
-    completed = 0;
-    pendingUpload = null;
-    overlay.querySelector("#upload-progress").hidden = true;
-    overlay.querySelector("#upload-progress-bar").value = 0;
-    overlay.querySelector("#upload-progress-text").textContent = "0%";
-    overlay.querySelector('button[type="submit"]').textContent = "Upload";
-  });
-  overlay.querySelector("#drive-upload-form").addEventListener("submit", async event => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const submit = form.querySelector('button[type="submit"]');
-    const input = form.querySelector("#drive-upload-file");
-    const files = Array.from(input.files);
-    let total;
-    try { total = validateUploadBatch(files); }
-    catch (error) { showGalleryToast(error.message); return; }
-    let uploaded = files.slice(0, completed).reduce((sum, file) => sum + file.size, 0);
-    input.disabled = true;
-    submit.disabled = true;
-    const progress = overlay.querySelector("#upload-progress");
-    const progressBar = overlay.querySelector("#upload-progress-bar");
-    const progressText = overlay.querySelector("#upload-progress-text");
-    progress.hidden = false;
-    try {
-      for (; completed < files.length; completed++) {
-        const file = files[completed];
-        let offset = 0;
-        if (pendingUpload) {
-          // The last response may have been lost after Drive accepted the bytes.
-          const status = await api("/api/upload/status?uploadId=" + encodeURIComponent(pendingUpload));
-          if (status.status === "failed") pendingUpload = null;
-          else if (status.status === "complete") offset = file.size;
-          else if (status.status === "uploading" && status.uploaded_bytes < file.size) offset = status.uploaded_bytes;
-          else throw new Error("Upload status could not be confirmed. Please retry.");
-        }
-        if (!pendingUpload) {
-          const started = await api("/api/upload/start", {
-            method: "POST",
-            body: JSON.stringify({
-              name: file.name, mimeType: file.type, sizeBytes: file.size,
-              lastModified: file.lastModified
-            })
-          });
-          pendingUpload = started.uploadId;
-        }
-        const chunkSize = 4 * 1024 * 1024;
-        while (offset < file.size) {
-          const bytes = await file.slice(offset, Math.min(offset + chunkSize, file.size)).arrayBuffer();
-          const result = await api(`/api/upload/chunk?uploadId=${encodeURIComponent(pendingUpload)}&offset=${offset}`, {
-            method: "PUT",
-            body: bytes,
-            headers: { "content-type": "application/octet-stream" }
-          });
-          if (!Number.isSafeInteger(result.uploadedBytes) || result.uploadedBytes <= offset ||
-              result.uploadedBytes > offset + bytes.byteLength || result.complete !== (result.uploadedBytes === file.size)) {
-            throw new Error("Drive did not confirm the upload.");
-          }
-          offset = result.uploadedBytes;
-          const percent = Math.min(100, Math.floor(((uploaded + offset) / total) * 100));
-          progressBar.value = percent;
-          progressText.textContent = `File ${completed + 1} of ${files.length} - ${percent}%`;
-        }
-        pendingUpload = null;
-        uploaded += file.size;
-      }
-      await loadGallery(true, true);
-      close();
-      showGalleryToast("Upload complete.");
-    } catch (error) {
-      input.disabled = false;
-      submit.disabled = false;
-      progressText.textContent = completed + " of " + files.length + " uploaded. Retry to continue.";
-      submit.textContent = "Retry";
-      showGalleryToast(error.message);
-    }
-  });
-}
-function watchOriginal(frame, media, item, playFallback) {
+function watchOriginal(frame, media, item, playFallback, lite = false) {
   let attempts = 0;
   const onError = () => {
     if (item.localOriginal && media.tagName === "IMG") {
@@ -1004,6 +1040,11 @@ function watchOriginal(frame, media, item, playFallback) {
     }
     if (media.tagName === "VIDEO" && playFallback) {
       playFallback();
+      return;
+    }
+    if (lite && media.tagName === "IMG") {
+      if (!attempts++) media.src = mediaUrl(item, true);
+      else frame.classList.add("media-unavailable");
       return;
     }
     if (media.tagName === "IMG" && attempts < 2) {
@@ -1028,8 +1069,11 @@ function watchOriginal(frame, media, item, playFallback) {
   };
 }
 
-function viewerMedia(item) {
-  const original = mediaUrl(item);
+function viewerMedia(item, lite) {
+  if (offlineView) return item.mimeType.startsWith("video/") ? "<video controls playsinline></video>"
+    : `<img alt="${escapeHtml(item.name)}" />`;
+  const thumbnail = mediaUrl(item, true);
+  const original = lite ? thumbnail + (thumbnail.includes("?") ? "&" : "?") + "preview=lite" : mediaUrl(item);
   return item.mimeType.startsWith("video/")
     ? `<video src="${original}" controls playsinline></video>`
     : `<img src="${original}" alt="${escapeHtml(item.name)}" />`;
@@ -1158,7 +1202,7 @@ async function showWebsiteActivity() {
       try {
         const { activity } = await api("/api/admin/activity" + (before ? "?before=" + before : ""));
         const rows = activity.slice(0, 100);
-        status.textContent = "Session log | Updated " + new Date().toLocaleTimeString() + " | Refreshes every 5s";
+        status.textContent = before ? "Earlier sessions" : "Updated " + new Date().toLocaleTimeString() + " · Refreshes every 15s";
         list.innerHTML = rows.map(row => `
           <li>
             <span><strong>${escapeHtml(row.email)}</strong>
@@ -1171,7 +1215,7 @@ async function showWebsiteActivity() {
           </li>`).join("") || "<li>No sessions recorded yet</li>";
         latest.hidden = !before;
         older.hidden = activity.length <= 100;
-        older.onclick = older.hidden ? null : () => { before = rows.at(-1).cursor; refresh(); };
+        older.onclick = older.hidden ? null : () => { before = rows[rows.length - 1].cursor; refresh(); };
       } catch (error) {
         list.replaceChildren();
         older.hidden = true;
@@ -1182,7 +1226,7 @@ async function showWebsiteActivity() {
         latest.disabled = older.disabled = false;
       }
     }
-    if (overlay.isConnected) timer = setTimeout(refresh, 5000);
+    if (overlay.isConnected && !before) timer = setTimeout(refresh, 15000);
   }
   await refresh();
 }
@@ -1233,6 +1277,7 @@ function showAdminPanel() {
         </ul></section>
         <section class="access-list"><h3>Media database</h3>
           <p class="subtle">${data.activeCount} active media · ${data.deletedCount} deleted metadata records</p>
+          <p id="admin-refresh-status" class="subtle" role="status" hidden></p>
           <div class="media-admin-actions">
             <button class="btn" id="refetch-media" type="button">Refetch from Drive</button>
             <button class="btn btn-quiet" id="purge-media" type="button">Delete deleted metadata</button>
@@ -1289,16 +1334,11 @@ function showAdminPanel() {
         button.textContent = button.dataset.email;
       }
     }));
-    overlay.querySelector("#refetch-media")?.addEventListener("click", async event => {
-      event.target.disabled = true;
-      try {
-        await api("/api/admin/media", { method: "POST", body: JSON.stringify({ action: "refetch" }) });
-        await render("Media metadata refetched from Google Drive.");
-        await loadGallery(false, false);
-      } catch (error) {
-        await render(error.message);
-      }
-    });
+    overlay.querySelector("#refetch-media").onclick = async () => {
+      const ok = await refreshFromDrive("admin");
+      if (ok && overlay.isConnected) await render("Album refreshed.");
+    };
+    displayRefresh();
     overlay.querySelector("#purge-media")?.addEventListener("click", async event => {
       event.target.disabled = true;
       try {
@@ -1312,7 +1352,7 @@ function showAdminPanel() {
   render();
 }
 function pageQuery(direction, cursor) {
-  const query = new URLSearchParams({ type: mediaFilterType });
+  const query = new URLSearchParams({ type: mediaFilterType, limit: profile.limit });
   const date = dateFilterValues[dateFilterType];
   if (date) query.set("date", date);
   if (direction) query.set("direction", direction);
@@ -1321,21 +1361,39 @@ function pageQuery(direction, cursor) {
 }
 
 function usePage(data, direction, cursor) {
+  currentRequest = { direction, cursor, number: data.page.offset != null ? data.page.offset / data.page.size + 1 : null };
+  watchBackgroundSync(data.pendingFiles);
   const previousEnd = pageStart + photos.length;
   displayedFilters = { type: mediaFilterType, date: dateFilterType, values: { ...dateFilterValues } };
   library = data.summary;
   photos = data.photos;
   page = data.page;
-  if (direction === "newer") pageStart = Math.max(0, (cursor ? pageStart : library.matched) - photos.length);
+  if (page.offset != null) pageStart = page.offset;
+  else if (direction === "newer") pageStart = Math.max(0, (cursor ? pageStart : library.matched) - photos.length);
   else pageStart = cursor ? previousEnd : 0;
   pageStart = Math.max(0, Math.min(pageStart, library.matched - photos.length));
 }
 
-async function browsePage(direction = "", viewer = null) {
+async function browsePage(direction = "", viewer = null, reload = false, number = null) {
+  if (offlineView) {
+    showSavedPage(number ? (number - 1) * profile.limit : pageStart + (direction === "older" ? profile.limit : -profile.limit));
+    if (!viewer) window.scrollTo(0, 0);
+    return true;
+  }
   // Cursors belong to the displayed filters until their replacement arrives.
-  if (direction && galleryRequest) return false;
-  const cursor = page[direction];
+  if ((direction || number) && galleryRequest) return false;
+  const start = pageStart;
+  if (reload) {
+    direction = currentRequest.direction;
+    number = currentRequest.number;
+  }
+  if (viewer && direction === "newer" && !page.newer) {
+    number = Math.ceil(library.matched / (page.size || profile.limit));
+    direction = "";
+  }
+  let cursor = reload ? currentRequest.cursor : page[direction];
   const query = pageQuery(direction, cursor);
+  if (number) query.set("page", number);
   galleryRequest?.abort();
   const request = galleryRequest = new AbortController();
   const content = document.querySelector("#gallery-content");
@@ -1343,17 +1401,24 @@ async function browsePage(direction = "", viewer = null) {
   try {
     let data = await api("/api/photos?" + query, { signal: request.signal });
     // A concurrent refresh can remove the last item beyond a cursor.
-    if (!data.photos.length && cursor && data.summary.matched) {
-      data = await api("/api/photos?" + pageQuery(), { signal: request.signal });
+    if (!data.photos.length && (cursor || number) && data.summary.matched) {
+      cursor = null;
       direction = "";
+      const fallback = pageQuery();
+      fallback.set("page", Math.ceil(data.summary.matched / profile.limit));
+      data = await api("/api/photos?" + fallback, { signal: request.signal });
     }
     if (request.signal.aborted || !galleryUser || (viewer && !viewer.isConnected)) return false;
     const summaryChanged = data.summary.total !== library.total ||
       data.summary.sizeBytes !== library.sizeBytes || data.summary.months.join() !== library.months.join();
     usePage(data, direction, direction ? cursor : null);
+    if (reload && cursor) pageStart = Math.max(0, Math.min(start, library.matched - photos.length));
+    lastGalleryLoadAt = Date.now();
     if (summaryChanged) renderTimeline();
     else renderTimelineContent();
-    if (!viewer) document.querySelector(".timeline-tools")?.scrollIntoView({ block:"start" });
+    const updates = document.querySelector("#updates-due");
+    if (updates) updates.hidden = true;
+    if (!viewer && !reload) window.scrollTo(0, 0);
     return true;
   } catch (error) {
     if (request.signal.aborted) return false;
@@ -1380,7 +1445,131 @@ async function browsePage(direction = "", viewer = null) {
   }
 }
 
-async function loadGallery(silent = false, refresh = false) {
+let refreshTask = null;
+let refreshProgress = "";
+let backgroundFiles = null;
+let backgroundTimer;
+
+// Only check on the five-minute cadence while a scan is pending. Avoid
+// replacing an open viewer or moving someone off the page they are reading.
+function watchBackgroundSync(count) {
+  clearTimeout(backgroundTimer);
+  backgroundFiles = count ?? null;
+  displayRefresh();
+  if (backgroundFiles == null) return;
+  const user = galleryUser;
+  backgroundTimer = setTimeout(async () => {
+    if (user !== galleryUser || !user) return;
+    if (document.hidden || refreshTask) return watchBackgroundSync(backgroundFiles);
+    try {
+      const status = await api("/api/refresh");
+      if (user !== galleryUser || refreshTask || backgroundFiles == null) return;
+      watchBackgroundSync(status.pendingFiles);
+      if (status.pendingFiles == null) {
+        if (pageStart || galleryRequest || document.querySelector(".lightbox")) {
+          const updates = document.querySelector("#updates-due");
+          if (updates) updates.hidden = false;
+        } else await loadGallery(true);
+      }
+    } catch (error) {
+      if (user !== galleryUser) return;
+      if (error.status === 401) return renderLogin("Please sign in again.");
+      watchBackgroundSync(backgroundFiles);
+    }
+  }, 5 * 60 * 1000);
+}
+
+function displayRefresh() {
+  const pending = backgroundFiles != null && !galleryRefreshError;
+  const message = refreshProgress || galleryRefreshError ||
+    (pending ? "Background refresh · " + backgroundFiles.toLocaleString() + " files checked" : "");
+  const banner = document.querySelector(".refresh-feedback");
+  if (banner) {
+    banner.hidden = !message;
+    banner.querySelector("span").textContent = message;
+    banner.querySelector("button").hidden = !!refreshProgress;
+    banner.querySelector("button").textContent = pending ? "Finish now" : "Retry";
+  }
+  const admin = document.querySelector("#admin-refresh-status");
+  if (admin) {
+    admin.hidden = !message;
+    admin.textContent = message;
+  }
+  for (const button of document.querySelectorAll("#refresh, #refetch-media")) {
+    button.disabled = !!refreshProgress;
+  }
+}
+
+function stopRefresh() {
+  clearTimeout(backgroundTimer);
+  backgroundFiles = null;
+  refreshTask?.controller.abort();
+  refreshTask = null;
+  refreshProgress = galleryRefreshError = "";
+}
+
+function refreshFromDrive(source = "menu") {
+  if (!galleryUser) return Promise.resolve(false);
+  if (refreshTask) {
+    // A scan started before an upload may already have passed its folder.
+    if (source === "upload") return refreshTask.promise.then(() => refreshFromDrive(source));
+    return refreshTask.promise;
+  }
+  const controller = new AbortController();
+  const task = refreshTask = {controller};
+  const user = galleryUser;
+  const { signal } = controller;
+  task.promise = (async () => {
+    galleryRefreshError = "";
+    refreshProgress = "Checking Google Drive…";
+    displayRefresh();
+    try {
+      let job;
+      for (let step = 0; step < 100; step++) {
+        const data = await api(source === "admin" ? "/api/admin/media" : "/api/refresh", {
+          method:"POST", signal,
+          body:JSON.stringify({action:"refetch", job, afterUpload: !job && source === "upload"})
+        });
+        if (signal.aborted || galleryUser !== user) return false;
+        if (data.status === "complete") {
+          watchBackgroundSync(null);
+          refreshProgress = "Updating the album…";
+          displayRefresh();
+          if (document.querySelector(".lightbox") || pageStart || galleryRequest) {
+            const updates = document.querySelector("#updates-due");
+            if (updates) updates.hidden = false;
+          } else if (!await loadGallery(true)) return false;
+          if (!signal.aborted && source !== "upload") showGalleryToast("Album refreshed.");
+          return true;
+        }
+        if (data.status !== "pending" || !data.job) throw new Error("Drive refresh unconfirmed. Please try again.");
+        job = data.job;
+        refreshProgress = `Checking Google Drive… ${data.processed.toLocaleString()} files checked`;
+        displayRefresh();
+      }
+      throw new Error("The album is still updating. Choose Retry to continue from the last page.");
+    } catch (error) {
+      if (signal.aborted || user !== galleryUser) return false;
+      if (error.status === 401) {
+        renderLogin("Please sign in again.");
+        return false;
+      }
+      galleryRefreshError = error instanceof TypeError
+        ? "Connection interrupted. Retry to resume refreshing the album." : error.message;
+      showGalleryToast(galleryRefreshError);
+      return false;
+    } finally {
+      if (refreshTask === task) {
+        refreshTask = null;
+        refreshProgress = "";
+        displayRefresh();
+      }
+    }
+  })();
+  return task.promise;
+}
+
+async function loadGallery(silent = false) {
   if (!galleryUser) return;
   const user = galleryUser;
   galleryRequest?.abort();
@@ -1391,7 +1580,6 @@ async function loadGallery(silent = false, refresh = false) {
   }
   try {
     const query = pageQuery();
-    if (refresh) query.set("refresh", "1");
     const [data, access] = await Promise.all([
       api("/api/photos?" + query, { signal: request.signal }),
       user.isAdmin ? api("/api/admin/viewers", { signal: request.signal }).catch(() => null) : null
@@ -1404,17 +1592,18 @@ async function loadGallery(silent = false, refresh = false) {
     galleryRefreshError = data.refreshFailed ? "Drive refresh failed. Showing the saved gallery." : "";
     if (data.refreshFailed) showGalleryToast(galleryRefreshError);
     renderTimeline();
+    return !data.refreshFailed;
   } catch (error) {
     if (user !== galleryUser || request.signal.aborted) return;
     if (error.status === 401) {
       return renderLogin();
     }
     console.error("Could not load the gallery", error);
-    if (installed && !error.status && error instanceof TypeError) return showSaved();
-    if (silent && photos.length) {
+    if (installed && !error.status && error instanceof TypeError && !silent) return showSaved();
+    if (silent && document.querySelector("#gallery-content")) {
       galleryRefreshError = "Refresh failed; showing the previous gallery.";
-      const footer = document.querySelector(".gallery-footer");
-      if (footer) footer.textContent = galleryRefreshError;
+      displayRefresh();
+      showGalleryToast(galleryRefreshError);
     } else {
       app.innerHTML = `<main class="shell"><div class="error">Could not load the gallery. Check your Cloudflare Worker logs and Google Drive configuration.</div><button class="btn" id="retry">Try again</button></main>`;
       document.querySelector("#retry").addEventListener("click", () => loadGallery());
@@ -1423,6 +1612,28 @@ async function loadGallery(silent = false, refresh = false) {
     if (galleryRequest === request) galleryRequest = null;
   }
 }
+const pendingFavorites = new Set();
+async function toggleFavorite(p) {
+  if (pendingFavorites.has(p.id)) return;
+  pendingFavorites.add(p.id);
+  try {
+    const result = await api("/api/features", { method: "POST", body: JSON.stringify({ action: "favorite", fileId: p.id }) });
+    p.favorite = result.favorited;
+    const cardButton = document.querySelector(`.photo-card[data-photo-id="${CSS.escape(p.id)}"] .card-favorite`);
+    cardButton?.setAttribute("aria-pressed", String(p.favorite));
+    const viewerButton = document.querySelector("#favorite-media");
+    if (viewerButton?.dataset.photoId === p.id) {
+      viewerButton.setAttribute("aria-pressed", String(p.favorite));
+      viewerButton.textContent = p.favorite ? "♥ Favorited" : "♡ Favorite";
+    }
+    if (mediaFilterType === "favorite" && !p.favorite) {
+      if (viewerButton?.dataset.photoId === p.id) document.querySelector("#close-lightbox").click();
+      if (photos.includes(p)) await browsePage("", null, true);
+    }
+  } catch (error) { showGalleryToast(error.message); }
+  finally { pendingFavorites.delete(p.id); }
+}
+
 function openLightbox(index, items = photos) {
   if (!items[index] || document.querySelector(".lightbox")) return;
   // One history entry per viewing session, including moves between pages.
@@ -1436,22 +1647,26 @@ function renderLightbox() {
   if (!p) return;
   lastViewed = p.id;
   const favorited = p.favorite;
-  const media = viewerMedia(p);
+  const lite = !offlineView && profile.name === "Lite" && p.mimeType.startsWith("image/") &&
+    (p.width * p.height > 2500000 || Number(p.sizeBytes) > 2000000 || /heic|heif/i.test(p.mimeType));
+  const media = viewerMedia(p, lite);
   const layer = document.createElement("div");
   layer.className = "lightbox";
   layer.innerHTML = `
-    <div class="lightbox-top"><span>${pageStart + currentIndex + 1} of ${library.matched}</span><div class="lightbox-actions"><button class="btn" id="rotate-media" type="button">Rotate 90°</button><a class="btn" href="${mediaUrl(p, false, true)}" download="${escapeHtml(p.name)}">Download</a></div><button class="lightbox-close" id="close-lightbox" type="button" aria-label="Close media"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg></button></div>
+    <div class="lightbox-top"><span>${pageStart + currentIndex + 1} of ${library.matched}</span><div class="lightbox-actions"><button class="btn" id="rotate-media" type="button">Rotate 90°</button><a class="btn" ${offlineView ? "hidden" : `href="${mediaUrl(p, false, true)}"`} download="${escapeHtml(p.name)}">Download</a></div><button class="lightbox-close" id="close-lightbox" type="button" aria-label="Close media"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg></button></div>
     <div class="lightbox-main"><button class="nav-btn" id="prev" aria-label="Previous">‹</button><div class="lightbox-media-frame" data-width="${Number(p.width) || 0}" data-height="${Number(p.height) || 0}">${media}</div><button class="nav-btn" id="next" aria-label="Next">›</button></div>
     <div class="lightbox-bottom">
       <span>${escapeHtml(photoDateTimeLabel(p))} · ${escapeHtml(formatFileSize(p.sizeBytes))}</span>
       <div class="lightbox-feature-actions">
+        ${lite ? '<button class="btn" type="button" id="load-original">Load original</button>' : ""}
         ${installed ? '<button class="btn" type="button" id="offline-media"></button>' : ""}
-        <button class="btn" id="favorite-media" type="button" aria-pressed="${favorited}">${favorited ? "♥ Favorited" : "♡ Favorite"}</button>
+        <button class="btn" id="favorite-media" data-photo-id="${escapeHtml(p.id)}" type="button" aria-pressed="${favorited}">${favorited ? "♥ Favorited" : "♡ Favorite"}</button>
       </div>
     </div>`;
   const frame = layer.querySelector(".lightbox-media-frame");
   const mediaElement = frame.querySelector("img,video");
   const playback = new AbortController();
+  if (installed) layer.querySelector(".lightbox-bottom").classList.add("with-offline");
   if (offlineView) layer.querySelector("#favorite-media").remove();
   const offlineButton = layer.querySelector("#offline-media");
   if (offlineButton) bindOfflineControl(offlineButton, p);
@@ -1475,12 +1690,35 @@ function renderLightbox() {
     }
   };
   const movie = !offlineView && mediaElement.tagName === "VIDEO" && (/^video\/(quicktime|mp4)/i.test(p.mimeType) || /\.mov$/i.test(p.name));
-  const stopWatching = watchOriginal(frame, mediaElement, p, movie ? playFallback : null);
+  let stopWatching = () => {};
+  let localOriginal;
   document.body.appendChild(layer);
-  if (mediaElement.tagName === "VIDEO" && !fallbackStarted) {
-    startVideo(frame, mediaElement, playback.signal, movie ? playFallback : null);
+  function startMedia(item, small = false) {
+    stopWatching = watchOriginal(frame, mediaElement, item, movie ? playFallback : null, small);
+    if (mediaElement.tagName === "VIDEO" && !fallbackStarted) {
+      startVideo(frame, mediaElement, playback.signal, movie ? playFallback : null);
+    }
   }
+  if (offlineView) {
+    const localPreview = app.querySelector(`.photo[data-index="${currentIndex}"] img`)?.src;
+    savedBlob(p).then(blob => {
+      if (playback.signal.aborted) return;
+      if (!blob) throw new Error("File unavailable");
+      const download = layer.querySelector("a[download]");
+      download.href = mediaElement.src = localOriginal = URL.createObjectURL(blob);
+      download.hidden = false;
+      startMedia({ ...p, localOriginal, localPreview });
+    }).catch(() => frame.classList.add("media-unavailable"));
+  } else startMedia(p, lite);
+  layer.querySelector("#load-original")?.addEventListener("click", event => {
+    event.currentTarget.remove();
+    stopWatching();
+    frame.classList.remove("media-unavailable");
+    mediaElement.src = mediaUrl(p);
+    startMedia(p);
+  });
   const opener = document.activeElement;
+  document.documentElement.classList.add("viewer-open");
   app.inert = true;
   layer.setAttribute("role", "dialog");
   layer.setAttribute("aria-modal", "true");
@@ -1492,9 +1730,12 @@ function renderLightbox() {
     stopWatching();
     playback.abort();
     resize?.disconnect();
+    if (!resize) window.removeEventListener("resize", applyRotation);
     releaseMedia(mediaElement);
+    if (localOriginal) URL.revokeObjectURL(localOriginal);
     layer.remove();
     document.removeEventListener("keydown", onKey);
+    document.documentElement.classList.remove("viewer-open");
     app.inert = false;
     opener?.focus({ preventScroll: true });
     if (returnOnline && !history.state?.galleryViewer) resumeGallery();
@@ -1518,6 +1759,7 @@ function renderLightbox() {
     };
     const resize = window.ResizeObserver && new ResizeObserver(applyRotation);
     resize?.observe(frame);
+    if (!resize) window.addEventListener("resize", applyRotation);
     applyRotation();
     rotationButton?.addEventListener("click", () => {
       const degrees = ((mediaRotations.get(p.id) || 0) + 90) % 360;
@@ -1551,6 +1793,7 @@ function renderLightbox() {
   layer.querySelector("#prev").addEventListener("click", () => move(-1));
   layer.querySelector("#next").addEventListener("click", () => move(1));
   if (mediaElement.tagName === "IMG") {
+    frame.classList.add("photo-frame");
     let start;
     frame.addEventListener("touchstart", event => {
       start = event.touches.length === 1 && (window.visualViewport?.scale ?? 1) === 1
@@ -1566,18 +1809,7 @@ function renderLightbox() {
       if (Math.abs(dx) > Math.max(60, Math.abs(dy) * 1.6)) move(dx < 0 ? 1 : -1);
     }, { passive: true });
   }
-  layer.querySelector("#favorite-media")?.addEventListener("click", async event => {
-    try {
-      const result = await api("/api/features", { method: "POST", body: JSON.stringify({ action: "favorite", fileId: p.id }) });
-      p.favorite = result.favorited;
-      event.target.setAttribute("aria-pressed", String(result.favorited));
-      event.target.textContent = result.favorited ? "♥ Favorited" : "♡ Favorite";
-      if (mediaFilterType === "favorite" && !p.favorite) {
-        if (layer.isConnected) close();
-        await browsePage();
-      }
-    } catch (error) { showGalleryToast(error.message); }
-  });
+  layer.querySelector("#favorite-media")?.addEventListener("click", () => toggleFavorite(p));
   layer.addEventListener("click", event => {
     if (event.target === layer) close();
   });
@@ -1687,8 +1919,11 @@ function latestGalleryRefresh(now) {
 }
 
 function refreshGalleryIfDue() {
-  if (galleryUser && !galleryRequest && !pageStart && !document.querySelector(".lightbox") && document.visibilityState === "visible" && lastGalleryLoadAt < latestGalleryRefresh(Date.now())) {
-    loadGallery(true);
+  if (galleryUser && backgroundFiles == null && !refreshTask && !galleryRequest && !document.querySelector(".lightbox") && document.visibilityState === "visible" && lastGalleryLoadAt < latestGalleryRefresh(Date.now())) {
+    if (pageStart) {
+      const updates = document.querySelector("#updates-due");
+      if (updates) updates.hidden = false;
+    } else loadGallery(true);
   }
 }
 

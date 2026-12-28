@@ -2,6 +2,12 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "family-album",
   "main": "src/worker.js",
+  "secrets": {
+    "required": [
+      "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "ADMIN_EMAILS", "SESSION_SECRET",
+      "SERVICE_ACCOUNT_JSON", "DRIVE_FOLDER_ID"
+    ]
+  },
   "compatibility_date": "2026-11-01",
   "observability": {
     "logs": {

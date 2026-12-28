@@ -6,13 +6,13 @@ let generation = 0;
 
 async function store(mode, action) {
   try {
-    database ??= new Promise((resolve, reject) => {
+    if (!database) database = new Promise((resolve, reject) => {
       const request = indexedDB.open("little-moments-thumbnails", 1);
       request.onupgradeneeded = () => {
         request.result.createObjectStore("images").createIndex("recent", "time");
       };
       request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
+      request.onerror = () => { database = undefined; reject(request.error); };
     });
     const db = await database;
     return await new Promise((resolve, reject) => {
@@ -32,9 +32,14 @@ export function clearThumbnails() {
   return store("readwrite", images => images.clear());
 }
 
-function save(key, blob) {
+async function save(key, blob) {
+  const version = generation;
+  let bytes;
+  try { bytes = await blob.arrayBuffer(); } catch { return; }
+  if (version !== generation) return;
   return store("readwrite", images => {
-    images.put({ blob, time: Date.now() }, key);
+    if (version !== generation) return;
+    images.put({ bytes, type: blob.type, time: Date.now() }, key);
     const count = images.count();
     count.onsuccess = () => {
       let excess = count.result - MAX_ITEMS;
@@ -62,7 +67,7 @@ export function dwellTimer(commit) {
   };
 }
 
-export function watchThumbnails(root, email) {
+export function watchThumbnails(root, email, profile) {
   const images = root.querySelectorAll(".photo-thumbnail");
   if (!email || !window.IntersectionObserver) {
     for (const image of images) {
@@ -80,6 +85,7 @@ export function watchThumbnails(root, email) {
     !document.querySelector(".lightbox, .admin-overlay, dialog[open], .hover-player-active");
   function update() {
     const active = unobstructed();
+    if (active) drain();
     for (const [image, timer] of timers) timer(visible.has(image), active);
   }
 
@@ -98,7 +104,7 @@ export function watchThumbnails(root, email) {
     const response = await fetch(path, { headers, signal, cache: "no-store" });
     const verified = response.headers.get("X-Thumbnail-Version") === version;
     let blob;
-    if (response.status === 204 && verified && cached) blob = cached.blob;
+    if (response.status === 204 && verified && cached) blob = cached.blob || new Blob([cached.bytes], { type: cached.type });
     else if (response.status === 200) blob = await response.blob();
     else {
       if (response.status === 401 || response.status === 403) clearThumbnails();
@@ -108,7 +114,7 @@ export function watchThumbnails(root, email) {
     if (signal.aborted) return;
     const url = URL.createObjectURL(blob);
     urls.push(url);
-    if (verified && blob.size <= MAX_BYTES && blob.type.startsWith("image/")) {
+    if (response.status === 200 && verified && blob.size <= MAX_BYTES && blob.type.startsWith("image/")) {
       image.addEventListener("load", () => {
         let started;
         const dwell = dwellTimer(() => {
@@ -119,7 +125,7 @@ export function watchThumbnails(root, email) {
         });
         const timer = (inView, active) => {
           if (!inView || !active) started = undefined;
-          else started ??= generation;
+          else if (started === undefined) started = generation;
           dwell(inView, active);
         };
         timers.set(image, timer);
@@ -129,15 +135,33 @@ export function watchThumbnails(root, email) {
     image.src = url;
   }
 
-  const loader = new IntersectionObserver(entries => {
-    for (const { target, isIntersecting } of entries) {
-      if (!isIntersecting) continue;
-      loader.unobserve(target);
-      load(target).catch(() => {
-        if (!signal.aborted) target.src = target.dataset.src;
+  // Skip thumbnails that scroll past while other requests are in flight.
+  // Each actual request still verifies the account and Drive membership.
+  const queued = new Set();
+  const limit = profile.concurrency;
+  let loading = 0;
+  function drain() {
+    if (!queued.size || !unobstructed()) return;
+    while (!signal.aborted && loading < limit && queued.size) {
+      const image = queued.values().next().value;
+      queued.delete(image);
+      loader.unobserve(image);
+      loading++;
+      load(image).catch(() => {
+        if (!signal.aborted) image.dispatchEvent(new Event("error"));
+      }).finally(() => {
+        loading--;
+        drain();
       });
     }
-  }, { rootMargin: "250px" });
+  }
+  const loader = new IntersectionObserver(entries => {
+    for (const { target, isIntersecting } of entries) {
+      if (isIntersecting) queued.add(target);
+      else queued.delete(target);
+    }
+    drain();
+  }, { rootMargin: profile.margin + "px" });
   const visibility = new IntersectionObserver(entries => {
     for (const { target, intersectionRatio } of entries) {
       if (intersectionRatio >= 0.5) visible.add(target);
@@ -156,6 +180,7 @@ export function watchThumbnails(root, email) {
     controller.abort();
     overlays.disconnect();
     loader.disconnect();
+    queued.clear();
     visibility.disconnect();
     for (const timer of timers.values()) timer(false);
     timers.clear();

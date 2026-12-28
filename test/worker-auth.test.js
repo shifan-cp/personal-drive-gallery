@@ -1,4 +1,4 @@
-import { applyGalleryMigrations } from "../test-support/gallery-db.js";
+import { applyGalleryMigrations, localD1 } from "../test-support/gallery-db.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker, { parseServiceAccountJson } from "../src/worker.js";
@@ -353,6 +353,7 @@ test("upload responses keep Drive links, IDs and provider errors server-side", a
   let mode = "start-error";
   t.mock.method(globalThis, "fetch", async (url, options) => {
     if (url.endsWith("/token")) return Response.json({ access_token: "mock" });
+    if (url.includes("/generateIds")) return Response.json({ids:["private-file"]});
     if (options.method === "POST") {
       if (mode === "start-error") return new Response(link, {status:403});
       return new Response(null, {headers:{location:link + "/session"}});
@@ -386,6 +387,17 @@ test("upload responses keep Drive links, IDs and provider errors server-side", a
     assert.deepEqual(await status.json(), {size_bytes:1, uploaded_bytes:1, status:"complete"});
     assert.equal(db.prepare("SELECT sum(photos) AS n FROM upload_totals").get().n, 1);
   }
+  mode = "throw";
+  const lost = await (await start()).json();
+  const query = "?uploadId=" + lost.uploadId;
+  const interrupted = await worker.fetch(new Request("https://gallery.test/api/upload/chunk" + query + "&offset=0", {
+    method:"PUT",headers:{cookie},body:new Uint8Array([1])
+  }),env);
+  assert.equal(interrupted.status,502);
+  assert.equal((await call("/api/upload/status"+query,{cookie},env)).status,502);
+  mode = "success";
+  const recovered = await call("/api/upload/status"+query,{cookie},env);
+  assert.deepEqual(await recovered.json(),{size_bytes:1,uploaded_bytes:1,status:"complete"});
   const started = await call("/api/upload/start", {
     method:"POST", cookie, body:{name:"another.jpg",mimeType:"image/jpeg",sizeBytes:6}
   }, env);
@@ -419,12 +431,13 @@ test("uploads pass through photo and video bytes and preserve valid modification
   let metadata, transferred;
   t.mock.method(globalThis, "fetch", async (url, options) => {
     if (url.endsWith("/token")) return Response.json({access_token:"mock"});
+    if (url.includes("/generateIds")) return Response.json({ids:["private-file"]});
     if (options.method === "POST") {
       metadata = JSON.parse(options.body);
       return new Response(null, {headers:{location:"https://drive.example/session"}});
     }
     transferred = options.body;
-    return Response.json({id:"mock"});
+    return Response.json({id:"private-file"});
   });
   const date = "2018-04-05T06:07:08.901Z";
   for (const [name, mimeType, data] of [
@@ -530,4 +543,26 @@ test("visit time survives retries, delayed pulses, and page close without double
   assert.equal((await visit("pulse", {sessionId, elapsed:45})).status, 404);
   assert.equal(db.prepare("SELECT total_seconds FROM website_visit_totals").get().total_seconds, 35);
   assert.equal(db.prepare("SELECT duration_seconds FROM website_visit_sessions").get().duration_seconds, 35);
+});
+
+test("an active lease reports busy across both refresh routes without contacting Drive", async t => {
+  const {DatabaseSync}=await import("node:sqlite");
+  const db=new DatabaseSync(":memory:");
+  t.after(()=>db.close());
+  applyGalleryMigrations(db);
+  db.exec("INSERT INTO gallery_sync VALUES (1,'v2:active',unixepoch()+60)");
+  const env = {DB:localD1(db), SESSION_SECRET, ADMIN_EMAILS};
+  const cookie = await sessionCookie("admin-one@gmail.com");
+  for (const path of ["/api/refresh","/api/admin/media"]) {
+    const response = await call(path,{cookie,method:"POST",body:{action:"refetch"}},env);
+    assert.equal(response.status,409);
+    assert.equal(response.headers.get("Retry-After"),"15");
+    const result = await response.json();
+    assert.equal(result.status,"busy");
+    assert.match(result.error,/already in progress/);
+  }
+  const previousClient = await call("/api/photos?refresh=1",{cookie},env);
+  assert.equal(previousClient.status,200);
+  assert.equal((await previousClient.json()).refresh.status,"busy");
+  assert.equal(db.prepare("SELECT owner FROM gallery_sync").get().owner,"v2:active");
 });

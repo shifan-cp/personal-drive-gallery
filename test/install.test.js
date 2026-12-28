@@ -17,7 +17,7 @@ function browser(userAgent) {
   };
   runInNewContext(readFileSync(new URL("../public/install.js", import.meta.url), "utf8"),
     { document, window: document, navigator: { userAgent } });
-  return { events, help, click: () => events.click({ target: { closest: () => true } }) };
+  return { events, help, window:document, click: () => events.click({ target: { closest: () => true } }) };
 }
 
 test("install help follows the browser when no prompt is available", async () => {
@@ -46,4 +46,13 @@ test("a native offer is used only once and a failed prompt shows help", async ()
   assert.ok(help.open);
   events.appinstalled();
   assert.ok(!help.open);
+});
+
+test("install instructions remain readable without a native dialog", async () => {
+  const { click, help, window } = browser("iPhone");
+  let instructions;
+  window.alert = text => { instructions = text; };
+  help.showModal = undefined;
+  await click();
+  assert.match(instructions, /Add to Home Screen/);
 });
