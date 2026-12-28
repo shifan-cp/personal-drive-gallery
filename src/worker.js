@@ -1,6 +1,7 @@
 import { reserveFileId, recoverUpload, finishUpload } from "./upload-recovery.js";
 import { refreshStep, RefreshBusy, RefreshTimeout } from "./gallery-sync.js";
 import { readGalleryPage } from "./gallery-pages.js";
+import { duplicateList, indexPreviews, reviewPair } from "./duplicates.js";
 import { whatsappFilenameCaptureDate } from "../public/timeline-dates.js";
 import { validateUploadBatch } from "../public/upload-validation.js";
 import {
@@ -315,7 +316,7 @@ async function driveListPage(token, query, pageToken, fullMetadata) {
   const params = new URLSearchParams({
     q: query,
     pageSize: fullMetadata ? "1000" : "160",
-    fields: "nextPageToken,incompleteSearch,files(id,name,mimeType,createdTime,modifiedTime,size," +
+    fields: "nextPageToken,incompleteSearch,files(id,name,mimeType,createdTime,modifiedTime,size,sha256Checksum,md5Checksum," +
       (fullMetadata ? "parents,trashed,thumbnailLink," : "") +
       "imageMediaMetadata(time,width,height),videoMediaMetadata(durationMillis,width,height))"
   });
@@ -334,7 +335,7 @@ function rememberDriveFile(token, file) {
 async function driveFileMetadata(token, fileId) {
   const cached = recentDriveMetadata.get(fileId);
   if (cached && cached.token === token && cached.until > Date.now()) return cached.file;
-  const params = new URLSearchParams({ fields: "id,name,mimeType,parents,trashed,size,modifiedTime,thumbnailLink" });
+  const params = new URLSearchParams({ fields: "id,name,mimeType,parents,trashed,size,modifiedTime,thumbnailLink,sha256Checksum,md5Checksum" });
   const response = await fetch(
     `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?${params}`,
     { headers: { authorization: `Bearer ${token}` } }
@@ -804,8 +805,23 @@ export function contentDispositionFilename(name) {
   );
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
+async function scanDuplicates(env) {
+  let token;
+  return indexPreviews(env.DB, async (id,checksum) => {
+    token ??= await getDriveAccessToken(env);
+    const file = await getMediaFileInGallery(token,env.DRIVE_FOLDER_ID,id);
+    if (!file?.thumbnailLink || (file.sha256Checksum || file.md5Checksum)!==checksum) throw new Error("No current preview");
+    const url = resizePreview(file.thumbnailLink,"=s72");
+    const response = await fetch(url,{headers:{authorization:`Bearer ${token}`}});
+    if (!response.ok || Number(response.headers.get("content-length"))>262144) throw new Error("Preview unavailable");
+    return response.arrayBuffer();
+  });
+}
+
 export function largePreviewLink(link, full = false, lite = false) {
-  const suffix = full ? "=s0" : lite ? "=s1280" : "=s2560";
+  return resizePreview(link,full ? "=s0" : lite ? "=s1280" : "=s2560");
+}
+function resizePreview(link,suffix) {
   const url = new URL(link);
   // Preserve the opaque Drive token and any query parameters.
   if (/=(?:s\d+|w\d+(?:-h\d+)?)(?:-[a-z\d]+)*$/i.test(url.pathname)) {
@@ -1369,6 +1385,20 @@ export default {
         return json({ photos: rows.map(publicCachedFile), summary, page, pendingFiles, refreshFailed, refresh });
       }
 
+      if (url.pathname === "/api/admin/duplicates") {
+        if (!await requireAdmin(request,env)) return json({error:"Unauthorized"},401);
+        if (request.method === "GET") {
+          const offset = Number(url.searchParams.get("offset"));
+          if (!Number.isSafeInteger(offset) || offset<0) return json({error:"Invalid page"},400);
+          return json(await duplicateList(env.DB,offset,url.searchParams.get("type")));
+        }
+        if (request.method !== "POST") return json({error:"Unsupported method"},405);
+        if (!request.headers.get("content-type")?.startsWith("application/json")) return json({error:"Expected JSON"},400);
+        const body = await request.json().catch(()=>null);
+        if (!await reviewPair(env.DB,body)) return json({error:"Pair changed. Reload the list."},409);
+        return json({ok:true});
+      }
+
       if (url.pathname === "/api/admin/media") {
         const admin = await requireAdmin(request, env);
         if (!admin) return json({ error: "Unauthorized" }, 401);
@@ -1422,7 +1452,9 @@ export default {
   async scheduled(_event, env, ctx) {
     ctx.waitUntil((async () => {
       try {
-        if (_event.cron === "2-59/5 * * * *") {
+        if (_event.cron === "4-59/5 * * * *") {
+          await scanDuplicates(env);
+        } else if (_event.cron === "2-59/5 * * * *") {
           const resumed = await runRefreshStep(env, undefined, {recoveryOnly:true});
           if (!resumed) await scanPendingDates(env);
         } else await runRefreshStep(env);

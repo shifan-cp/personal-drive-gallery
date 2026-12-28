@@ -1,5 +1,6 @@
 import { profile, settings, setupExperience } from "./experience.js";
 import { showUploadPanel, closeUpload, hasPendingUpload } from "./upload-panel.js";
+import { showDuplicates } from "./duplicates.js";
 import { watchThumbnails, clearThumbnails } from "./thumbnails.js";
 import { setOfflineAccount, savedBlob, savedFiles, savedKeys, saveOriginal, removeSaved, onSavedChange, onAccountChange, notifyAccountChange } from "./offline.js";
 
@@ -928,7 +929,8 @@ function renderTimeline() {
         </section>
         ${settings()}
         ${galleryUser?.isAdmin ? `<button class="btn" id="manage-access">Manage access${pendingAccessRequestCount ? ` <span class="request-badge">${pendingAccessRequestCount}</span>` : ""}</button>` : ""}
-        ${galleryUser?.isAdmin ? `<button class="btn" id="website-activity">Website activity</button>` : ""}
+        ${galleryUser?.isAdmin ? `<button class="btn" id="review-duplicates">Duplicate review</button>
+          <button class="btn" id="website-activity">Website activity</button>` : ""}
         ${galleryUser?.isAdmin ? "" : `<button class="btn" id="request-viewer">Request access for someone</button>`}
         <button class="btn" id="refresh">${icon("refresh")} Refresh album</button>
         <button class="btn" type="button" data-install>Install App</button>
@@ -1032,6 +1034,8 @@ function renderTimeline() {
   renderTimelineContent();
   document.querySelector("#refresh").onclick = () => refreshFromDrive();
   document.querySelector("#manage-access")?.addEventListener("click", showAdminPanel);
+  document.querySelector("#review-duplicates")?.addEventListener("click", () =>
+    showDuplicates({api,escapeHtml,createAdminOverlay,showGalleryToast}));
   document.querySelector("#website-activity")?.addEventListener("click", () => {
     setMenuOpen(false);
     showWebsiteActivity();

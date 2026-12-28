@@ -15,3 +15,4 @@ service-account*.json
 *.bundle
 .DS_Store
 /public/player/
+/private-reports/

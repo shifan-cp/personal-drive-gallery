@@ -254,12 +254,27 @@ After deployment, verify the sign-in page, `/manifest.webmanifest`, icons and `/
 
 ## Operations
 
+### Review duplicate photos and videos
+
+Open **Menu → Duplicate review** as an administrator. **Identical content** means the Drive checksums match, even for renamed files. **Possible duplicate** means two small Drive previews look similar. This can catch compressed messaging-app copies. Videos use a single preview frame and a duration check when available. Crops, edits, missing thumbnails and different video frames can lead to misses. Similar shots can be different moments.
+
+Compare both originals before choosing which to keep. Resolution and size are clues. A larger file can be an upscale, and a video may have different audio. **Copy filename** helps you locate the copy on your phone. **Open in Drive** targets that specific file and requires its own Drive permissions. The gallery never deletes either file. If you remove one from Drive, the pair disappears after the next successful full sync. Use **Menu → Refresh album** to start one sooner, then reopen the list.
+
+**Not a duplicate** hides that pair for all admins. **Undo last dismissal** is available during the review session. A rename keeps the decision, while replacement content is evaluated again.
+
+Choose **Video review** to include clips with identical durations or those within 100 ms with the same capture day and similar aspect ratios. These timing leads may be unrelated. Use **Play video** on both sides to check the footage and audio before deciding.
+
+Both video review filters compare clips dated no more than seven calendar days apart in India, including the same day. Choose **Videos within 7 days** for pairs whose durations differ by at most 100 ms. This view works before previews finish scanning and includes different filenames and resolutions.
+
+Apply `0022_duplicates.sql` and `0023_video_review.sql` before deploying. The first complete sync backfills checksums. The scheduled scanner prioritizes up to five videos per batch and compares small JPEG previews in the Worker, storing only signatures and review data in D1. Unavailable previews retry after a day. Files lacking Drive checksums are excluded.
+
 ### Sync and timeline dates
 
 | Worker cron in UTC | Job |
 | --- | --- |
 | `30 */2 * * *` | Start or continue a scan on even hours in India Standard Time. |
 | `2-59/5 * * * *` | Continue an unfinished scan every five minutes, starting at minute 2. When idle, check up to two embedded capture dates. |
+| `4-59/5 * * * *` | Process up to six pending duplicate previews every five minutes, starting at minute 4. |
 
 ### Refresh and Free plan usage
 

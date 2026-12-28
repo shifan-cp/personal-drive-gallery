@@ -102,6 +102,20 @@ async function call(path, { method = "GET", cookie, body } = {}, env = testEnvir
   }), env);
 }
 
+test("duplicate review requires administrator access",async t=>{
+  const {DatabaseSync}=await import("node:sqlite");
+  const db=new DatabaseSync(":memory:");
+  t.after(()=>db.close());
+  applyGalleryMigrations(db);
+  const {env}=testEnvironment(["viewer@gmail.com"]);
+  const path="/api/admin/duplicates";
+  const cookie=await sessionCookie("viewer@gmail.com");
+  assert.equal((await call(path,{cookie},env)).status,401);
+  assert.equal((await call(path,{cookie,method:"POST",body:{}},env)).status,401);
+  env.DB=localD1(db);
+  assert.equal((await call(path,{cookie:await sessionCookie("admin-one@gmail.com")},env)).status,200);
+});
+
 test("accepts a service-account JSON string wrapped in single quotes", () => {
   const json = '{"type":"service_account","client_email":"book@project.iam.gserviceaccount.com","private_key":"-----BEGIN PRIVATE KEY-----\\nABC\\n-----END PRIVATE KEY-----\\n"}';
   assert.deepEqual(parseServiceAccountJson(`'${json}'`), JSON.parse(json));

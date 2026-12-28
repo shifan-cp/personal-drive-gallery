@@ -1,0 +1,35 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync, readdirSync } from "node:fs";
+
+test("recover existing hearts, then follow exact reuploads across sync and purge", t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const apply = name => db.exec(readFileSync("migrations/" + name, "utf8"));
+  readdirSync("migrations").filter(n => n.endsWith(".sql") && n < "0024").sort().forEach(apply);
+  const add = (id, hash) => db.prepare("INSERT INTO media_metadata(file_id,name,mime_type,drive_checksum) VALUES (?,?,'image/jpeg',?)").run(id,id,hash);
+  const hearts = () => db.prepare("SELECT email,file_id,created_at FROM favorites ORDER BY email").all().map(Object.values);
+  add("old","abc");
+  db.exec("INSERT INTO favorites(email,file_id,created_at) VALUES ('a','old','1'),('b','old','2'); UPDATE media_metadata SET deleted_at='gone'");
+  add("new","abc");
+  apply("0024_favorite_reuploads.sql");
+  assert.deepEqual(hearts(), [["a","new","1"],["b","new","2"]]);
+  const purge = () => db.exec("DELETE FROM media_metadata WHERE deleted_at IS NOT NULL");
+  purge();
+  assert.deepEqual(hearts(), [["a","new","1"],["b","new","2"]]);
+  db.exec("DELETE FROM favorites WHERE email='a'; UPDATE media_metadata SET deleted_at='gone'");
+  purge();
+  assert.equal(db.prepare("SELECT missing_checksum FROM favorites WHERE email='b'").get().missing_checksum, "abc");
+  add("old","different");
+  add("renamed","abc");
+  assert.deepEqual(hearts(), [["b","renamed","2"]]);
+  add("copy","abc");
+  assert.deepEqual(hearts(), [["b","renamed","2"]]);
+  db.exec("UPDATE media_metadata SET deleted_at='gone' WHERE file_id='renamed'");
+  assert.deepEqual(hearts(), [["b","copy","2"]]);
+  db.exec("UPDATE media_metadata SET deleted_at='gone'; UPDATE media_metadata SET deleted_at=NULL WHERE file_id='renamed'");
+  assert.deepEqual(hearts(), [["b","renamed","2"]]);
+  db.exec("UPDATE media_metadata SET deleted_at=NULL WHERE file_id='copy'; INSERT INTO favorites(email,file_id,created_at) VALUES ('b','copy','3'); UPDATE media_metadata SET deleted_at='gone' WHERE file_id='renamed'");
+  assert.deepEqual(hearts(), [["b","copy","3"]]);
+});

@@ -91,7 +91,7 @@ export async function refreshStep(env, token, helpers, { job, recoveryOnly = fal
       INSERT INTO media_metadata (
         file_id, name, mime_type, size_bytes, width, height, duration_millis,
         captured_at, drive_created_at, modified_time, capture_date_source,
-        needs_embedded_date, identity_key, deleted_at, synced_at
+        needs_embedded_date, identity_key, drive_checksum, deleted_at, synced_at
       ) SELECT file_id,
         json_extract(payload,'$.name'), json_extract(payload,'$.mimeType'),
         json_extract(payload,'$.sizeBytes'), json_extract(payload,'$.width'),
@@ -99,7 +99,7 @@ export async function refreshStep(env, token, helpers, { job, recoveryOnly = fal
         json_extract(payload,'$.capturedAt'), json_extract(payload,'$.driveCreatedAt'),
         json_extract(payload,'$.modifiedTime'), json_extract(payload,'$.captureDateSource'),
         json_extract(payload,'$.needsEmbeddedDate'), json_extract(payload,'$.identityKey'),
-        NULL, strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        json_extract(payload,'$.checksum'), NULL, strftime('%Y-%m-%dT%H:%M:%fZ','now')
       FROM gallery_stage WHERE owner = ?2 AND payload IS NOT NULL
         AND EXISTS (SELECT 1 FROM gallery_sync WHERE owner = ?1)
       ON CONFLICT(file_id) DO UPDATE SET
@@ -115,6 +115,7 @@ export async function refreshStep(env, token, helpers, { job, recoveryOnly = fal
         capture_date_source = excluded.capture_date_source,
         needs_embedded_date = excluded.needs_embedded_date,
         identity_key = excluded.identity_key,
+        drive_checksum = excluded.drive_checksum,
         deleted_at = NULL,
         synced_at = excluded.synced_at
       WHERE media_metadata.deleted_at IS NOT NULL
@@ -130,6 +131,7 @@ export async function refreshStep(env, token, helpers, { job, recoveryOnly = fal
          OR excluded.capture_date_source IS NOT media_metadata.capture_date_source
          OR excluded.needs_embedded_date IS NOT media_metadata.needs_embedded_date
          OR excluded.identity_key IS NOT media_metadata.identity_key
+         OR excluded.drive_checksum IS NOT media_metadata.drive_checksum
       `).bind(owner,jobId),
       DB.prepare(`
         UPDATE media_metadata SET deleted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
@@ -165,7 +167,7 @@ async function changedFiles(env, files, helpers) {
   const existingMedia = await env.DB.prepare(
     `SELECT file_id, name, mime_type, size_bytes, width, height, duration_millis,
             captured_at, drive_created_at, modified_time, capture_date_source,
-            needs_embedded_date, identity_key, deleted_at
+            needs_embedded_date, identity_key, deleted_at, drive_checksum
      FROM media_metadata WHERE file_id IN (SELECT value FROM json_each(?1))`
   ).bind(JSON.stringify(files.map(file => file.id))).all();
   const existingById = new Map(
@@ -185,9 +187,11 @@ async function changedFiles(env, files, helpers) {
       }
       item.needsEmbeddedDate = false;
     }
-    if (existing?.identity_key && !mediaMetadataNeedsWrite(existing, item, existing.identity_key)) continue;
+    const checksum = file.sha256Checksum || file.md5Checksum || null;
+    if (existing?.identity_key && existing.drive_checksum === checksum &&
+        !mediaMetadataNeedsWrite(existing, item, existing.identity_key)) continue;
     const identityKey = await mediaIdentityKey(item);
-    changes.push([item.id, { ...item, identityKey, needsEmbeddedDate: Boolean(item.needsEmbeddedDate) }]);
+    changes.push([item.id, { ...item, identityKey, checksum, needsEmbeddedDate: Boolean(item.needsEmbeddedDate) }]);
   }
   return changes;
 }
