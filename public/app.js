@@ -70,7 +70,7 @@ async function showSaved() {
     <p class="subtle" id="moment-count">Opening saved files…</p>
     <p class="subtle">These copies are available to anyone using this app on this device. Signing out clears them.</p>
     ${pageControls()}
-    <div id="gallery-content" class="${showDetails ? "with-details" : ""}"></div>${pageControls()}</main>`;
+    <div id="gallery-content" class="${showDetails ? "with-details" : ""}"></div>${pageControls(true)}</main>`;
   document.querySelector("#reconnect").onclick = () => {
     if (!navigator.onLine) showGalleryToast("Connect to the internet to open the full gallery.");
     else location.reload();
@@ -387,10 +387,10 @@ function groupByMonth(items) {
     return b.localeCompare(a);
   });
 }
-function monthLabel(key) {
+function monthLabel(key, style = "long") {
   if (key === "unknown") return "Date unknown";
   const [year, month] = key.split("-").map(Number);
-  return formatTimelineDate(new Date(Date.UTC(year, month - 1, 15, 12)), { month:"long", year:"numeric" });
+  return formatTimelineDate(new Date(Date.UTC(year, month - 1, 15, 12)), { month:style, year:"numeric" });
 }
 function dateLabel(value, includeYear = true) {
   if (!value) return "Date unknown";
@@ -467,7 +467,7 @@ function dateFilterMarkup() {
       ${option("", "All dates")}
       ${years.map(year => `<optgroup label="${escapeHtml(year)}">
         ${option(year, "All of " + year)}
-        ${months.filter(month => month.startsWith(year)).map(month => option(month, monthLabel(month))).join("")}
+        ${months.filter(month => month.startsWith(year)).map(month => option(month, monthLabel(month, "short"))).join("")}
       </optgroup>`).join("")}
     </select>${icon("down")}
   </label>`;
@@ -701,33 +701,48 @@ function renderTimelineContent() {
     const total = Math.max(1, Math.ceil(library.matched / size));
     const current = Math.min(total, Math.floor(pageStart / size) + 1);
     const picker = nav.querySelector(".page-picker");
-    picker.textContent = `Page ${current} of ${total} ▾`;
-    picker.setAttribute("aria-expanded", "false");
-    const form = nav.querySelector("form");
-    form.hidden = true;
     const first = Math.max(1, Math.min(current - 2, total - 4));
     const numbers = Array.from({length: Math.min(total, 5)}, (_, i) => first + i);
-    form.innerHTML = `<div class="page-numbers">${numbers.map(n =>
-      `<button type="button" class="btn" data-page="${n}" aria-label="Page ${n}" ${n === current ? 'aria-current="page"' : ""}>${n}</button>`
-    ).join("")}</div><label>Go to page <input type="number" inputmode="numeric" min="1" max="${total}" required value="${current}"></label>
-      <button class="btn" type="submit">Go</button>`;
-    const input = form.querySelector("input");
-    function toggle(open) {
-      form.hidden = !open;
-      picker.setAttribute("aria-expanded", String(open));
-      if (!open) picker.focus({preventScroll:true});
-    }
-    picker.onclick = () => toggle(form.hidden);
-    form.onkeydown = event => { if (event.key === "Escape") toggle(false); };
     function jump(n) {
-      toggle(false);
       if (n === current) return;
       if (Math.abs(n - current) === 1) browsePage(n < current ? "newer" : "older");
       else browsePage("", null, false, n);
     }
-    form.onsubmit = event => { event.preventDefault(); jump(input.valueAsNumber); };
-    for (const button of form.querySelectorAll("[data-page]")) {
-      button.onclick = () => jump(Number(button.dataset.page));
+    if (!picker) {
+      if (first > 1) numbers.unshift(1);
+      if (numbers[numbers.length - 1] < total) numbers.push(total);
+    }
+    const buttons = numbers.map(n => {
+      const extra = n !== 1 && n !== total && Math.abs(n - current) > 1;
+      return `<button type="button" class="btn${extra ? " extra-page" : ""}" data-page="${n}" aria-label="Page ${n}" ${n === current ? 'aria-current="page"' : ""}>${n}</button>`;
+    }).join("");
+    if (picker) {
+      picker.textContent = `Page ${current} of ${total} ▾`;
+      const form = nav.querySelector("form");
+      form.innerHTML = `<div class="page-numbers">${buttons}</div><label>Go to page <input type="number" inputmode="numeric" min="1" max="${total}" required value="${current}"></label>
+        <button class="btn" type="submit">Go</button>`;
+      function toggle(open) {
+        form.hidden = !open;
+        picker.setAttribute("aria-expanded", String(open));
+        if (!open) picker.focus({preventScroll:true});
+      }
+      form.hidden = true;
+      picker.setAttribute("aria-expanded", "false");
+      picker.onclick = () => toggle(form.hidden);
+      form.onkeydown = event => { if (event.key === "Escape") toggle(false); };
+      form.onsubmit = event => {
+        event.preventDefault();
+        toggle(false);
+        jump(form.querySelector("input").valueAsNumber);
+      };
+    } else {
+      nav.querySelector(".page-numbers").innerHTML = buttons;
+    }
+    for (const button of nav.querySelectorAll("[data-page]")) {
+      button.onclick = () => {
+        if (picker) picker.click();
+        jump(Number(button.dataset.page));
+      };
     }
     for (const button of nav.querySelectorAll("[data-direction]")) {
       const direction = button.dataset.direction;
@@ -859,7 +874,12 @@ function renderUploadNotices() {
   }
 }
 
-function pageControls() {
+function pageControls(bottom = false) {
+  if (bottom) return `<nav class="gallery-pages bottom-pages" aria-label="Page numbers" hidden>
+    <button class="btn" data-direction="newer" type="button" aria-label="Previous page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <div class="page-numbers"></div>
+    <button class="btn" data-direction="older" type="button" aria-label="Next page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
+  </nav>`;
   return `<nav class="gallery-pages" aria-label="Gallery pages" hidden>
     <button class="btn" data-direction="newer" type="button">&#8249; Newer</button>
     <button class="btn page-picker" type="button" aria-expanded="false"></button>
@@ -884,7 +904,7 @@ function renderTimeline() {
       </div>
       <div class="gallery-shortcuts">
         ${installed ? `<button class="btn shortcut" id="open-saved" aria-label="Saved offline" title="Saved offline">${icon("offline")}</button>` : ""}
-        <button class="btn" id="upload-media">${icon("upload")} Upload</button>
+        <button class="btn" id="upload-media" aria-label="Upload" title="Upload">${icon("upload")}<span>Upload</span></button>
         <button class="btn" id="gallery-menu" aria-label="Menu" title="Account and settings" aria-expanded="false" aria-controls="gallery-actions">
           <span class="avatar">${escapeHtml(Array.from(galleryUser?.name || galleryUser?.email || "?")[0].toUpperCase())}</span>${icon("down")}
         </button>
@@ -930,7 +950,7 @@ function renderTimeline() {
       <span></span><button class="btn" type="button" id="retry-refresh">Retry</button>
     </div>
     <div id="gallery-content" class="${showDetails ? "with-details" : ""}"></div>
-    ${pageControls()}
+    ${pageControls(true)}
     <footer class="gallery-footer">
       Capture dates shown in IST
       <button class="btn" id="back-top">${icon("up")} Back to top</button>

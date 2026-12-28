@@ -86,13 +86,18 @@ async function checkScaling(browser, origin) {
     const picker = phone.locator(".page-picker").first();
     assert.match(await picker.innerText(),/Page 2 of 2084/);
     await picker.tap();
-    await phone.tap('[data-page="5"]');
+    await phone.tap('form [data-page="5"]');
     await phone.waitForSelector('[data-photo-id="192"]');
     await picker.tap();
     await phone.fill(".gallery-pages input","21");
     await phone.tap('.gallery-pages button[type="submit"]');
     await phone.waitForSelector('[data-photo-id="960"]');
     assert.match(await picker.innerText(),/Page 21 of 2084/);
+    assert.equal(await phone.innerText(".bottom-pages [aria-current]"),"21");
+    assert.ok(await phone.isVisible('.bottom-pages [data-page="2084"]'));
+    assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await phone.tap('.bottom-pages [data-page="1"]');
+    await phone.waitForSelector('[data-photo-id="0"]');
     await phone.tap("#gallery-menu");
     await phone.selectOption('[data-setting="performance"]',"full");
     await phone.waitForFunction(() => document.querySelectorAll(".photo-card").length === 160);
@@ -271,9 +276,15 @@ async function check() {
       });
       assert.deepEqual(overflow, [], JSON.stringify(page.viewportSize()));
     };
-    for (const [width,height] of [[320,568],[360,720],[740,360],[768,1024],[1440,900]]) {
+    for (const [width,height] of [[320,568],[360,720],[390,844],[412,915],[740,360],[768,1024],[1440,900]]) {
       await page.setViewportSize({width,height});
       await checkLayout(".photo-card");
+      if (width <= 430) {
+        const title = await page.locator("#collection-title").boundingBox();
+        const date = await page.locator("#album-date").boundingBox();
+        assert.ok(title.x + title.width <= date.x && title.y < date.y + date.height, "Title and tools fit together");
+        assert.ok(await page.locator(".brand-mark").isVisible());
+      }
       await page.locator(".photo").first().click();
       await checkLayout(".lightbox");
       await page.keyboard.press("Escape");

@@ -1,6 +1,6 @@
-const CACHE_NAME = "little-moments-v31";
+const CACHE_NAME = "little-moments-v33";
 const SHELL_URLS = ["/", "/styles.css", "/app.js", "/timeline-dates.js", "/upload-validation.js", "/upload-panel.js", "/manifest.webmanifest",
-  "/experience.js", "/install.js", "/thumbnails.js", "/offline.js", "/favicon.ico", "/apple-touch-icon.png", "/icon-32.png", "/icon-96.png", "/icon-192.png", "/icon-512.png"];
+  "/experience.js", "/install.js", "/thumbnails.js", "/offline.js", "/favicon.ico", "/apple-touch-icon.png", "/icon-32.png", "/icon-96.png", "/icon-192.png", "/icon-512.png", "/icon-maskable.png"];
 
 self.addEventListener("install", event => {
   event.waitUntil((async () => {

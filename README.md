@@ -1,3 +1,5 @@
+<img src="public/icon-192.png" width="72" height="72" alt="Little Moments app icon" />
+
 # Little Moments
 
 Little Moments is a self-hosted family gallery built with Google Drive, Cloudflare Workers and D1. Approved Gmail accounts can contribute to a shared album, keep personal favorites and save selected originals for offline viewing in the installed app.
@@ -8,17 +10,32 @@ This repository contains the application code and a configuration template. To j
 
 ## Screenshots
 
-The desktop timeline shows the album in light mode. Use the date picker and media tabs to narrow the selection, or open the page count to jump ahead.
+### Desktop timeline
 
-![Desktop timeline with a date picker, media filters, page controls and a four-column grid of landscape illustrations](docs/screenshots/timeline.png)
+Filter the album by year, month or media type. The count under **Timeline** shows which items are on the current page and how much storage the album uses.
 
-The same sample album is shown below in dark mode on mobile. Lite mode fits fewer items on each page, so the page count is higher.
+![Light desktop timeline with a date picker, photo and video filters, favorites and a four-column grid](docs/screenshots/timeline.png)
 
-| Jump to a page | Adjust appearance and performance | Add photos and videos |
+### Mobile and installed app
+
+On phones, the media tabs stay at the bottom as you scroll. Tap the page count at the top to jump to any page, or use the numbered buttons below the last row of photos.
+
+| Timeline | Jump to a page | Bottom navigation |
 | :---: | :---: | :---: |
-| [![Mobile timeline with numbered buttons and a Go to page field](docs/screenshots/pages.png)](docs/screenshots/pages.png) | [![Account menu with System appearance and Auto selecting Lite](docs/screenshots/preferences.png)](docs/screenshots/preferences.png) | [![Add to album dialog with a file picker and upload limit](docs/screenshots/upload.png)](docs/screenshots/upload.png) |
+| [![Dark mobile timeline with date and detail controls beside the title](docs/screenshots/mobile.png)](docs/screenshots/mobile.png) | [![Expanded page selector with nearby pages and a Go to page field](docs/screenshots/pages.png)](docs/screenshots/pages.png) | [![Light mobile timeline with page numbers, an orange next arrow and Back to top](docs/screenshots/navigation.png)](docs/screenshots/navigation.png) |
 
-*Screenshots use a demo account and sample illustrations to keep the family album private.*
+The same 1,648 items span 11 pages on the desktop in **Full** mode and 35 pages on the phone in **Lite** mode. Both views show the whole album.
+
+<details>
+<summary>View the photo viewer, upload panel and account settings</summary>
+
+| View and save offline | Upload to the album | Choose a theme and performance level |
+| :---: | :---: | :---: |
+| [![Photo viewer with rotate, download, offline and favorite controls](docs/screenshots/viewer.png)](docs/screenshots/viewer.png) | [![Add to album panel with a file picker and upload limit](docs/screenshots/upload.png)](docs/screenshots/upload.png) | [![Account menu showing System appearance and automatic Lite mode](docs/screenshots/preferences.png)](docs/screenshots/preferences.png) |
+
+</details>
+
+*These screenshots use a demo account and sample illustrations. Select a mobile screenshot to see it at full size.*
 
 ## Use the gallery
 
@@ -56,12 +73,12 @@ Lite opens large photos with a smaller Drive preview when available. **Load orig
 | Find media | Choose **All**, **Photos**, **Videos** or **Favorites**. The tabs stay at the bottom on phones. Use **All dates** to select a year or month across the whole collection. |
 | Show file details | Select the list icon beside the date picker for filenames, sizes and times. The app remembers this setting on your device. |
 | Collapse dates | Select a month or day heading. Its count covers the current page. Collapsed groups stay closed while browsing in the same session. |
-| Change pages | Use **Newer** and **Older** to move one page at a time. Select the page count to choose a nearby page or enter a number in **Go to page** and select **Go**. |
+| Change pages | Use **Newer** and **Older** at the top or the arrows and page numbers at the bottom. To jump farther, select the page count, enter a number in **Go to page** and select **Go**. |
 | View media | Open a card. Use the arrows or keyboard to move between items and across pages. Swipe horizontally on photos. Videos keep their playback controls. |
 | Return to the grid | Use **Back**, **Escape** or the close button. **Forward** can reopen the last item while it remains on the current page. |
 | Keep a favorite | Select **Favorite** in the viewer. Favorites belong to the signed-in account. |
 | Rotate or download | Rotation changes the current view. **Download** retrieves the original file. |
-| Upload | Select **Upload** to choose photos and videos or drag files into the dialog. Review the selection and total size, then press **Upload**. SVG is excluded. The batch limit is 1 GiB, shown as 1 GB in the app. |
+| Upload | Select **Upload** (the up arrow on small phones) to choose photos and videos or drag files into the dialog. Review the selection and total size, then press **Upload**. SVG is excluded. The batch limit is 1 GiB, shown as 1 GB in the app. |
 
 Uploads run sequentially in 4 MiB chunks. Choose **Pause** to stop sending chunks and **Resume** to check Drive for accepted bytes. Keep the dialog open to preserve retry progress. Closing a paused dialog discards its local retry state. Retry skips completed files, checks the last confirmed offset and restarts a failed session when needed. The gallery requests a Drive refresh after the batch completes.
 
