@@ -2,40 +2,50 @@
 
 # Little Moments
 
-Little Moments is a self-hosted family gallery built with Google Drive, Cloudflare Workers and D1. Approved Gmail accounts can contribute to a shared album, keep personal favorites and save selected originals for offline viewing in the installed app.
+**A private baby album on your own Google Drive, shared with the people you choose.**
 
-This repository contains the application code and a configuration template. To join an existing album, ask its administrator for the private address. To host your own, start with [local setup](#local-setup).
+Grandma caught the first giggle on video. You took the birthday photos. Little Moments brings them together in one timeline so the people closest to your baby can watch them grow, even from far away.
 
-[Screenshots](#screenshots) · [Use the gallery](#use-the-gallery) · [Offline files](#offline-files-and-device-storage) · [Local setup](#local-setup) · [Testing](#testing) · [Deployment](#deployment) · [Operations](#operations)
+![Little Moments desktop album with a first birthday video, a cuddle with Grandma and everyday family photos](docs/screenshots/timeline.png)
+
+[Join a family album](#join-a-family-album) · [Start your own](#start-your-own-album) · [Explore the app](#screenshots) · [Upload photos and videos](#browse-and-share) · [Hosting guide](#local-setup)
+
+## Join a family album
+
+1. Ask the parent or album host for their private gallery link. Each family runs its own gallery.
+2. Open the link and choose **Continue with Google**. Use the Gmail address you shared with the host. If prompted, select **Request access** and sign in again after approval.
+3. Open a photo, swipe through the day or tap the heart to keep a personal favorite. Choose **Upload** to add your own photos and videos when uploads are enabled.
+
+[Install the app](#install-the-app) to keep the album on your home screen. You can [save a few favorites offline](#offline-files-and-device-storage) to show grandparents on a visit without Wi-Fi.
+
+## Start your own album
+
+1. **Choose a dedicated Google Drive folder.** Put only the photos and videos you want everyone in the album to see there. Little Moments includes nested folders, so you can organize them by month or milestone.
+2. **Set up your family's gallery.** Follow the [setup guide](#local-setup) and [deployment steps](#deployment). The originals stay in Google Drive. A Cloudflare Worker serves the gallery, and D1 stores the album index and access records.
+3. **Share the gallery link privately.** Approve each person's Gmail account in **Menu → Manage access**. Relatives can also request access for someone else, and you decide who joins.
+
+> **Before sharing baby photos**
+>
+> Everyone you approve can see the shared album and download originals. Favorites are personal, but marking a photo as a favorite doesn't hide it from others. Removing access can't take back downloads or erase copies on a disconnected device. Agree with family members before reposting or forwarding photos.
 
 ## Screenshots
 
-### Desktop timeline
+The timeline groups photos and videos by date. Jump to a birthday month, filter for videos or open **Favorites** to revisit the moments you saved.
 
-Filter the album by year, month or media type. The count under **Timeline** shows which items are on the current page and how much storage the album uses.
-
-![Light desktop timeline with a date picker, photo and video filters, favorites and a four-column grid](docs/screenshots/timeline.png)
-
-### Mobile and installed app
-
-On phones, the media tabs stay at the bottom as you scroll. Tap the page count at the top to jump to any page, or use the numbered buttons below the last row of photos.
-
-| Timeline | Jump to a page | Bottom navigation |
+| Browse on your phone | See a photo up close | Add a family memory |
 | :---: | :---: | :---: |
-| [![Dark mobile timeline with date and detail controls beside the title](docs/screenshots/mobile.png)](docs/screenshots/mobile.png) | [![Expanded page selector with nearby pages and a Go to page field](docs/screenshots/pages.png)](docs/screenshots/pages.png) | [![Light mobile timeline with page numbers, an orange next arrow and Back to top](docs/screenshots/navigation.png)](docs/screenshots/navigation.png) |
-
-The same 1,648 items span 11 pages on the desktop in **Full** mode and 35 pages on the phone in **Lite** mode. Both views show the whole album.
+| [![Dark mobile timeline of baby photos and a birthday video](docs/screenshots/mobile.png)](docs/screenshots/mobile.png) | [![Grandma holding the baby in the viewer with download and offline controls](docs/screenshots/viewer.png)](docs/screenshots/viewer.png) | [![Upload panel with First steps.jpg selected](docs/screenshots/upload.png)](docs/screenshots/upload.png) |
 
 <details>
-<summary>View the photo viewer, upload panel and account settings</summary>
+<summary>See page navigation and display settings</summary>
 
-| View and save offline | Upload to the album | Choose a theme and performance level |
+| Jump to a page | Browse older memories | Adjust appearance |
 | :---: | :---: | :---: |
-| [![Photo viewer with rotate, download, offline and favorite controls](docs/screenshots/viewer.png)](docs/screenshots/viewer.png) | [![Add to album panel with a file picker and upload limit](docs/screenshots/upload.png)](docs/screenshots/upload.png) | [![Account menu showing System appearance and automatic Lite mode](docs/screenshots/preferences.png)](docs/screenshots/preferences.png) |
+| [![Page picker with a Go to page field](docs/screenshots/pages.png)](docs/screenshots/pages.png) | [![Page numbers and Back to top below the photos](docs/screenshots/navigation.png)](docs/screenshots/navigation.png) | [![Account menu with appearance and performance settings](docs/screenshots/preferences.png)](docs/screenshots/preferences.png) |
 
 </details>
 
-*These screenshots use a demo account and sample illustrations. Select a mobile screenshot to see it at full size.*
+*These screenshots show the app running locally with a fictional family, AI-generated photos and sample album data. No private album photos were used.*
 
 ## Use the gallery
 
@@ -80,7 +90,9 @@ Lite opens large photos with a smaller Drive preview when available. **Load orig
 | Rotate or download | Rotation changes the current view. **Download** retrieves the original file. |
 | Upload | Select **Upload** (the up arrow on small phones) to choose photos and videos or drag files into the dialog. Review the selection and total size, then press **Upload**. SVG is excluded. The batch limit is 1 GiB, shown as 1 GB in the app. |
 
-Uploads run sequentially in 4 MiB chunks. Choose **Pause** to stop sending chunks and **Resume** to check Drive for accepted bytes. Keep the dialog open to preserve retry progress. Closing a paused dialog discards its local retry state. Retry skips completed files, checks the last confirmed offset and restarts a failed session when needed. The gallery requests a Drive refresh after the batch completes.
+**Keep browsing while you upload.** Choose **Minimize** to keep a progress button on screen. Tap **Restore** to return to the upload. Keep the app open until it finishes. Your phone may suspend uploads if you switch apps or lock the screen.
+
+Choose **Pause** to stop and **Resume** to continue. If the connection drops, reconnect and choose **Retry**. Keep the selection open or minimized. Closing a paused upload or reloading the app loses its local progress. The app checks what Drive received, skips completed files and requests an album refresh when the batch finishes.
 
 ### Install the app
 
@@ -108,6 +120,10 @@ When the connection returns, the app checks the account. If access is still vali
 A quick scroll, hidden tab or open viewer interrupts the thumbnail timer. The app checks the account, file and modification time online before reusing a stored thumbnail. Clearing thumbnails leaves offline saves intact. Clearing browser site data or storage eviction can remove both. Keep originals in Drive.
 
 ## Local setup
+
+This section is for the person hosting the album. Family members only need the [gallery link and an approved Gmail account](#join-a-family-album).
+
+[Testing](#testing) · [Deployment](#deployment) · [Operations](#operations) · [Troubleshooting](#troubleshooting) · [Project map](#project-map)
 
 Use Node.js **22.19.0 or newer** with npm. The locked Wrangler version requires at least 22.19.0, and the tests use `node:sqlite`. Commands below use PowerShell from the repository root. Other shells can use `npm` and `npx` in place of `npm.cmd` and `npx.cmd`.
 
