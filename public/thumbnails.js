@@ -82,7 +82,7 @@ export function watchThumbnails(root, email, profile) {
   const visible = new Set();
   const timers = new Map();
   const unobstructed = () => !document.hidden &&
-    !document.querySelector(".lightbox, .admin-overlay, dialog[open], .hover-player-active");
+    !document.querySelector(".lightbox, .admin-overlay:not([hidden]), dialog[open], .hover-player-active");
   function update() {
     const active = unobstructed();
     if (active) drain();
@@ -174,7 +174,7 @@ export function watchThumbnails(root, email, profile) {
     visibility.observe(image);
   }
   const overlays = new MutationObserver(update);
-  overlays.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["open", "class"] });
+  overlays.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["open", "class", "hidden"] });
   document.addEventListener("visibilitychange", update, { signal });
   return () => {
     controller.abort();

@@ -1,4 +1,4 @@
-const CACHE_NAME = "little-moments-v33";
+const CACHE_NAME = "little-moments-v36";
 const SHELL_URLS = ["/", "/styles.css", "/app.js", "/timeline-dates.js", "/upload-validation.js", "/upload-panel.js", "/manifest.webmanifest",
   "/experience.js", "/install.js", "/thumbnails.js", "/offline.js", "/favicon.ico", "/apple-touch-icon.png", "/icon-32.png", "/icon-96.png", "/icon-192.png", "/icon-512.png", "/icon-maskable.png"];
 

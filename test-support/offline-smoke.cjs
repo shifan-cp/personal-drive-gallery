@@ -71,6 +71,30 @@ async function checkScaling(browser, origin) {
   });
   try {
     await phone.goto(origin);
+    let releaseUpload;
+    const heldUpload = new Promise(resolve => { releaseUpload = resolve; });
+    await phone.route("**/api/upload/start", route => route.fulfill({json:{uploadId:"scroll"}}));
+    await phone.route("**/api/upload/chunk**", async route => {
+      await heldUpload;
+      await route.abort();
+    });
+    await phone.tap("#upload-media");
+    await phone.setInputFiles("#drive-upload-file", {name:"scroll.png", mimeType:"image/png", buffer:image});
+    const sending = phone.waitForRequest("**/api/upload/chunk**");
+    await phone.tap("#drive-upload-form button");
+    await sending;
+    await phone.tap("#minimize-upload");
+    await phone.locator(".photo").nth(40).evaluate(el=>el.scrollIntoView({block:"center"}));
+    await phone.waitForFunction(() => document.querySelectorAll(".photo-thumbnail")[40]?.naturalWidth > 0);
+    await phone.evaluate(() => window.dispatchEvent(new Event("offline")));
+    await phone.tap(".compact-upload");
+    await phone.keyboard.press("Escape");
+    await phone.waitForSelector(".compact-upload");
+    releaseUpload();
+    await phone.waitForSelector('.compact-upload:has-text("interrupted")');
+    await phone.tap(".compact-upload");
+    await phone.waitForSelector('#drive-upload-form button:text("Retry")');
+    await phone.tap("#close-upload");
     await phone.waitForFunction(() => document.querySelectorAll(".photo-thumbnail[src]").length >= 4);
     assert.equal(await phone.locator(".photo-card").count(),48);
     assert.equal(await phone.locator("video").count(),0);
@@ -248,7 +272,17 @@ async function check() {
     await phone.waitForSelector('.lightbox[aria-label="491"]');
     await mobile.close();
     const desktop = await browser.newPage({viewport:{width:1366,height:768}});
+    await desktop.route("**/api/me", route => route.fulfill({json:{authenticated:true,isAdmin:true,email:"sample@example.org"}}));
+    let releaseSummary;
+    const summary = new Promise(resolve => { releaseSummary = resolve; });
+    await desktop.route("**/api/admin/viewers", async route => {
+      await summary;
+      await route.fulfill({json:{accessRequests:[{}]}});
+    });
     await desktop.goto(origin);
+    await desktop.waitForSelector(".photo-card");
+    releaseSummary();
+    await desktop.waitForSelector("#manage-access .request-badge", {state:"attached"});
     await desktop.locator(".photo").first().click();
     assert.equal(await desktop.locator(".card-offline").count(),0);
     await desktop.keyboard.press("ArrowRight");

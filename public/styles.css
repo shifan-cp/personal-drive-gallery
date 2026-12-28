@@ -84,7 +84,8 @@ button:focus-visible, input:focus-visible { outline: 3px solid #746ae4; outline-
 #gallery-content[aria-busy="true"] { opacity:.6; pointer-events:none; }
 
 html.viewer-open { overflow:hidden; }
-html:has(.lightbox, .admin-overlay) { overflow:hidden; }
+html:has(.lightbox, .admin-overlay:not([hidden])) { overflow:hidden; }
+.admin-overlay[hidden] { display:none; }
 html { scrollbar-gutter:stable; }
 .lightbox-media-frame.photo-frame { touch-action:pan-y pinch-zoom; }
 .lightbox :focus-visible { outline:3px solid #cfe0c8; outline-offset:2px; }
@@ -157,7 +158,7 @@ html { scrollbar-gutter:stable; }
 .card-favorite[aria-pressed="true"] svg { fill:#ff7385; stroke:#ffabba; }
 :is(.card-download, .card-offline, .card-favorite):focus-visible { outline:2px solid white; outline-offset:2px; }
 @media (hover:hover) and (pointer:fine) {
-  .photo-card:not(:hover):not(:has(:focus-visible)) :is(.card-download, .card-offline, .card-favorite) {
+  .photo-card:not(:hover):not(:has(:focus-visible)) :is(.card-offline, .card-favorite) {
     opacity:0; pointer-events:none;
   }
 }
@@ -396,7 +397,7 @@ html { scrollbar-gutter:stable; }
 
 /* Keep controls available on touch laptops even when a mouse is connected. */
 @media (any-pointer:coarse) {
-  .photo-card:not(:hover):not(:has(:focus-visible)) :is(.card-download, .card-offline, .card-favorite) {
+  .photo-card:not(:hover):not(:has(:focus-visible)) :is(.card-offline, .card-favorite) {
     opacity:1; pointer-events:auto;
   }
 
@@ -528,6 +529,7 @@ button, select, .btn { -webkit-tap-highlight-color:transparent; touch-action:man
   .media-filter-option .ui-icon { width:22px; height:22px; }
   .gallery-footer { padding-bottom:calc(60px + env(safe-area-inset-bottom)); }
   .gallery-status-toast { bottom:calc(76px + env(safe-area-inset-bottom)); }
+  body:has(.media-filter) .compact-upload { bottom:calc(76px + env(safe-area-inset-bottom)); }
   .month { margin-top:8px; }
   .month h2 { font-size:1.12rem; }
   .grid { gap:7px; }
@@ -558,7 +560,11 @@ button, select, .btn { -webkit-tap-highlight-color:transparent; touch-action:man
 
 .login-card .switch-account, .back-signin { display:flex; align-items:center; justify-content:center; width:100%; min-height:44px; font-size:.9rem; color:var(--clay-dark); }
 .upload-panel { width:min(100%, 480px); }
-.upload-panel .admin-heading { align-items:center; }
+.upload-panel .admin-heading { align-items:center; flex-wrap:wrap; gap:8px; }
+.upload-panel h2 { margin-right:auto; }
+.compact-upload { position:fixed; z-index:9; right:16px; bottom:calc(16px + env(safe-area-inset-bottom)); max-width:calc(100vw - 32px); min-height:44px; box-shadow:0 6px 24px #1f1b1833; }
+body:has(.compact-upload:not([hidden])) .gallery-status-toast { margin-bottom:56px; }
+body:has(.lightbox, .admin-overlay:not([hidden])) .compact-upload { display:none; }
 .file-drop { display:grid; position:relative; justify-items:center; text-align:center; gap:7px; padding:32px 10px; margin-top:18px; background:var(--soft); border-radius:14px; border:1.5px dashed var(--accent-line); color:var(--clay-dark); }
 .file-drop .ui-icon { width:32px; height:32px; margin-bottom:6px; }
 .file-drop:focus-within, .file-drop.dragging { background:var(--selected); border-color:var(--clay); outline:2px solid var(--accent-line); }
@@ -572,8 +578,7 @@ button, select, .btn { -webkit-tap-highlight-color:transparent; touch-action:man
 #upload-progress-text { white-space:normal; }
 .upload-panel progress { accent-color:var(--clay); }
 @media (any-pointer:coarse), (max-width:760px) {
-  .drop-hint, #gallery-content:not(.with-details) .card-download { display:none; }
-  #gallery-content:not(.with-details) .card-favorite { right:6px; }
+  .drop-hint { display:none; }
 }
 
 #album-date[data-filtered="true"] { background-color:var(--selected); border-color:var(--accent-line); color:var(--clay-dark); }

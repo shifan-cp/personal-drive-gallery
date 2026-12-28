@@ -1,5 +1,5 @@
 import { profile, settings, setupExperience } from "./experience.js";
-import { showUploadPanel, closeUpload } from "./upload-panel.js";
+import { showUploadPanel, closeUpload, hasPendingUpload } from "./upload-panel.js";
 import { watchThumbnails, clearThumbnails } from "./thumbnails.js";
 import { setOfflineAccount, savedBlob, savedFiles, savedKeys, saveOriginal, removeSaved, onSavedChange, onAccountChange, notifyAccountChange } from "./offline.js";
 
@@ -43,6 +43,12 @@ function localUrl(blob) {
 }
 
 async function showSaved() {
+  if (hasPendingUpload()) {
+    showGalleryToast(navigator.onLine
+      ? "Finish or close the upload before opening saved files."
+      : "Offline. Your selection is still here. Retry when connected.");
+    return;
+  }
   stopRefresh();
   returnOnline = false;
   lastViewed = null;
@@ -148,6 +154,7 @@ let galleryRefreshError = "";
 let galleryUser = null;
 let pendingAccessRequestCount = 0;
 let uploadNotices = [];
+let noticeRequest;
 let analyticsSessionId = null;
 let analyticsHeartbeat = null;
 const mediaRotations = new Map();
@@ -857,6 +864,7 @@ function renderUploadNotices() {
     dismiss.textContent = "Dismiss";
     dismiss.setAttribute("aria-label", "Dismiss uploads from " + email);
     dismiss.addEventListener("click", async () => {
+      noticeRequest?.abort();
       dismiss.disabled = true;
       try {
         await api("/api/admin/upload-notices/dismiss", {
@@ -1251,7 +1259,14 @@ async function showWebsiteActivity() {
   await refresh();
 }
 
+function updateAccessCount(access) {
+  pendingAccessRequestCount = (access.accessRequests || []).length;
+  const button = document.querySelector("#manage-access");
+  if (button) button.innerHTML = `Manage access${pendingAccessRequestCount ? ` <span class="request-badge">${pendingAccessRequestCount}</span>` : ""}`;
+}
+
 function showAdminPanel() {
+  noticeRequest?.abort();
   const overlay = createAdminOverlay();
   async function render(message = "") {
     let data = { admins: [], viewers: [], accessRequests: [], accessRequestsTableAvailable: true, activeCount: 0, deletedCount: 0 };
@@ -1265,11 +1280,7 @@ function showAdminPanel() {
     } catch (error) {
       loadError = error.message;
     }
-    pendingAccessRequestCount = (data.accessRequests || []).length;
-    const manageButton = document.querySelector("#manage-access");
-    if (manageButton) {
-      manageButton.innerHTML = `Manage access${pendingAccessRequestCount ? ` <span class="request-badge">${pendingAccessRequestCount}</span>` : ""}`;
-    }
+    if (!loadError) updateAccessCount(data);
     overlay.innerHTML = `
       <section class="admin-panel" role="dialog" aria-modal="true" aria-labelledby="admin-title">
         <header class="admin-heading">
@@ -1442,7 +1453,7 @@ async function browsePage(direction = "", viewer = null, reload = false, number 
     return true;
   } catch (error) {
     if (request.signal.aborted) return false;
-    if (installed && error instanceof TypeError) {
+    if (installed && error instanceof TypeError && !hasPendingUpload()) {
       await showSaved();
       return false;
     }
@@ -1470,6 +1481,14 @@ let refreshProgress = "";
 let backgroundFiles = null;
 let backgroundTimer;
 
+function deferGalleryUpdate() {
+  if (!pageStart && !galleryRequest && window.scrollY < 80 &&
+      !document.querySelector(".lightbox, .admin-overlay:not([hidden]), #gallery-actions:not([hidden])")) return false;
+  const updates = document.querySelector("#updates-due");
+  if (updates) updates.hidden = false;
+  return true;
+}
+
 // Only check on the five-minute cadence while a scan is pending. Avoid
 // replacing an open viewer or moving someone off the page they are reading.
 function watchBackgroundSync(count) {
@@ -1486,10 +1505,7 @@ function watchBackgroundSync(count) {
       if (user !== galleryUser || refreshTask || backgroundFiles == null) return;
       watchBackgroundSync(status.pendingFiles);
       if (status.pendingFiles == null) {
-        if (pageStart || galleryRequest || document.querySelector(".lightbox")) {
-          const updates = document.querySelector("#updates-due");
-          if (updates) updates.hidden = false;
-        } else await loadGallery(true);
+        if (!deferGalleryUpdate()) await loadGallery(true);
       }
     } catch (error) {
       if (user !== galleryUser) return;
@@ -1521,6 +1537,7 @@ function displayRefresh() {
 }
 
 function stopRefresh() {
+  noticeRequest?.abort();
   clearTimeout(backgroundTimer);
   backgroundFiles = null;
   refreshTask?.controller.abort();
@@ -1555,10 +1572,7 @@ function refreshFromDrive(source = "menu") {
           watchBackgroundSync(null);
           refreshProgress = "Updating the album…";
           displayRefresh();
-          if (document.querySelector(".lightbox") || pageStart || galleryRequest) {
-            const updates = document.querySelector("#updates-due");
-            if (updates) updates.hidden = false;
-          } else if (!await loadGallery(true)) return false;
+          if (!deferGalleryUpdate() && !await loadGallery(true)) return false;
           if (!signal.aborted && source !== "upload") showGalleryToast("Album refreshed.");
           return true;
         }
@@ -1600,18 +1614,24 @@ async function loadGallery(silent = false) {
   }
   try {
     const query = pageQuery();
-    const [data, access] = await Promise.all([
-      api("/api/photos?" + query, { signal: request.signal }),
-      user.isAdmin ? api("/api/admin/viewers", { signal: request.signal }).catch(() => null) : null
-    ]);
+    const data = await api("/api/photos?" + query, { signal: request.signal });
     if (user !== galleryUser || request.signal.aborted) return;
-    uploadNotices = access?.uploadNotices || [];
-    if (access) pendingAccessRequestCount = (access.accessRequests || []).length;
     usePage(data);
     lastGalleryLoadAt = Date.now();
     galleryRefreshError = data.refreshFailed ? "Drive refresh failed. Showing the saved gallery." : "";
     if (data.refreshFailed) showGalleryToast(galleryRefreshError);
     renderTimeline();
+    // The album is usable even when the admin summary is slow or unavailable.
+    if (user.isAdmin) {
+      noticeRequest?.abort();
+      const summary = noticeRequest = new AbortController();
+      api("/api/admin/viewers", { signal: summary.signal }).then(access => {
+        if (summary.signal.aborted || user !== galleryUser) return;
+        updateAccessCount(access);
+        uploadNotices = access.uploadNotices || [];
+        renderUploadNotices();
+      }, () => {});
+    }
     return !data.refreshFailed;
   } catch (error) {
     if (user !== galleryUser || request.signal.aborted) return;
@@ -1625,7 +1645,7 @@ async function loadGallery(silent = false) {
       displayRefresh();
       showGalleryToast(galleryRefreshError);
     } else {
-      app.innerHTML = `<main class="shell"><div class="error">Could not load the gallery. Check your Cloudflare Worker logs and Google Drive configuration.</div><button class="btn" id="retry">Try again</button></main>`;
+      app.innerHTML = `<main class="shell"><div class="error" role="alert">Couldn’t load the gallery. Check your connection and try again.</div><button class="btn" id="retry">Try again</button></main>`;
       document.querySelector("#retry").addEventListener("click", () => loadGallery());
     }
   } finally {
@@ -1940,10 +1960,7 @@ function latestGalleryRefresh(now) {
 
 function refreshGalleryIfDue() {
   if (galleryUser && backgroundFiles == null && !refreshTask && !galleryRequest && !document.querySelector(".lightbox") && document.visibilityState === "visible" && lastGalleryLoadAt < latestGalleryRefresh(Date.now())) {
-    if (pageStart) {
-      const updates = document.querySelector("#updates-due");
-      if (updates) updates.hidden = false;
-    } else loadGallery(true);
+    if (!deferGalleryUpdate()) loadGallery(true);
   }
 }
 

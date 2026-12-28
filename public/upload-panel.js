@@ -2,16 +2,22 @@ import { formatFileSize } from "./timeline-dates.js";
 import { validateUploadBatch } from "./upload-validation.js";
 
 let active;
+export function hasPendingUpload() {
+  return active?.hasFiles() ?? false;
+}
+
 export function closeUpload() {
-  active?.();
+  active?.dismiss();
 }
 
 export function showUploadPanel({ api, refreshFromDrive, showGalleryToast }) {
+  if (active) return active.restore();
   const overlay = document.createElement("div");
   overlay.className = "admin-overlay";
   overlay.innerHTML = `<section class="admin-panel upload-panel" role="dialog" aria-modal="true" aria-labelledby="upload-title">
     <header class="admin-heading">
       <h2 id="upload-title">Add to album</h2>
+      <button class="btn btn-quiet" id="minimize-upload" type="button" hidden>Minimize</button>
       <button class="btn btn-quiet" id="close-upload" type="button">Close</button>
     </header>
     <form id="drive-upload-form">
@@ -34,6 +40,12 @@ export function showUploadPanel({ api, refreshFromDrive, showGalleryToast }) {
   document.body.appendChild(overlay);
   app.inert = true;
   const closeButton = overlay.querySelector("#close-upload");
+  const minimize = overlay.querySelector("#minimize-upload");
+  const compact = document.createElement("button");
+  compact.type = "button";
+  compact.className = "btn compact-upload";
+  compact.hidden = true;
+  document.body.appendChild(compact);
   const input = overlay.querySelector("#drive-upload-file");
   const submit = overlay.querySelector('button[type="submit"]');
   const selection = overlay.querySelector(".selection");
@@ -42,12 +54,27 @@ export function showUploadPanel({ api, refreshFromDrive, showGalleryToast }) {
   let controller;
   const dismiss = () => {
     controller?.abort();
+    const returnFocus = !overlay.hidden || document.activeElement === compact;
+    compact.remove();
     overlay.remove();
-    app.inert = false;
-    opener?.focus({ preventScroll:true });
+    if (!overlay.hidden) app.inert = false;
+    if (returnFocus) opener?.focus({ preventScroll:true });
     active = null;
   };
-  active = dismiss;
+  const restore = () => {
+    compact.hidden = true;
+    overlay.hidden = false;
+    app.inert = true;
+    (controller ? minimize : submit.disabled ? input : submit).focus();
+  };
+  active = { dismiss, restore, hasFiles: () => input.files.length > 0 };
+  compact.addEventListener("click", restore);
+  minimize.addEventListener("click", () => {
+    overlay.hidden = true;
+    app.inert = false;
+    compact.hidden = false;
+    compact.focus({ preventScroll:true });
+  });
   const close = () => {
     if (controller) {
       controller.abort();
@@ -55,17 +82,22 @@ export function showUploadPanel({ api, refreshFromDrive, showGalleryToast }) {
     }
     dismiss();
   };
-  overlay.addEventListener("click", event => { if (event.target === overlay) close(); });
+  function leavePanel() {
+    if (controller) minimize.click();
+    else close();
+  }
+  overlay.addEventListener("click", event => { if (event.target === overlay) leavePanel(); });
   overlay.querySelector("#close-upload").addEventListener("click", close);
   let completed = 0;
   let pendingUpload = null;
   overlay.addEventListener("keydown", event => {
-    if (event.key === "Escape") close();
+    if (event.key === "Escape") leavePanel();
     if (event.key !== "Tab") return;
     const last = !submit.disabled ? submit : !input.disabled ? input : closeButton;
-    if ((event.shiftKey && event.target === closeButton) || (!event.shiftKey && event.target === last)) {
+    const first = minimize.hidden ? closeButton : minimize;
+    if ((event.shiftKey && event.target === first) || (!event.shiftKey && event.target === last)) {
       event.preventDefault();
-      (event.shiftKey ? last : closeButton).focus();
+      (event.shiftKey ? last : first).focus();
     }
   });
   overlay.addEventListener("dragover", event => {
@@ -119,15 +151,20 @@ export function showUploadPanel({ api, refreshFromDrive, showGalleryToast }) {
     controller = new AbortController();
     const { signal } = controller;
     closeButton.textContent = "Pause";
-    closeButton.focus();
+    minimize.hidden = false;
+    minimize.focus();
     const progress = overlay.querySelector("#upload-progress");
     const progressBar = overlay.querySelector("#upload-progress-bar");
     const progressText = overlay.querySelector("#upload-progress-text");
     progress.hidden = false;
     progressText.textContent = "Checking upload...";
+    const updateCompact = () => {
+      compact.textContent = `Uploading ${completed + 1} of ${files.length} · ${progressBar.value}% · Restore`;
+    };
     try {
       for (; completed < files.length; completed++) {
         const file = files[completed];
+        updateCompact();
         let offset = 0;
         if (pendingUpload) {
           // The last response may have been lost after Drive accepted the bytes.
@@ -163,6 +200,7 @@ export function showUploadPanel({ api, refreshFromDrive, showGalleryToast }) {
           const percent = Math.min(100, Math.floor(((uploaded + offset) / total) * 100));
           progressBar.value = percent;
           progressText.textContent = `File ${completed + 1} of ${files.length} - ${percent}%`;
+          updateCompact();
         }
         pendingUpload = null;
         uploaded += file.size;
@@ -177,9 +215,11 @@ export function showUploadPanel({ api, refreshFromDrive, showGalleryToast }) {
       controller = null;
       if (!overlay.isConnected) return;
       closeButton.textContent = "Close";
+      minimize.hidden = true;
       input.disabled = false;
       submit.disabled = false;
-      submit.focus();
+      if (overlay.hidden) compact.textContent = "Upload interrupted · Restore";
+      else submit.focus();
       if (signal.aborted) {
         progressText.textContent = "Paused. Resume to check progress with Drive.";
         submit.textContent = "Resume";

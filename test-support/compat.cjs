@@ -44,7 +44,19 @@ async function exercise(browser, name, origin, mobile) {
     await page.emulateMedia({ colorScheme:"dark" });
     await page.waitForSelector('html[data-theme="dark"]');
     await page.click("#gallery-menu");
+    const checkDownloads = async () => {
+      const links = page.locator(".card-download");
+      assert.equal(await links.count(), 3);
+      assert.ok(await links.evaluateAll(items => items.every(link => {
+        const box = link.getBoundingClientRect();
+        const favorite = link.parentElement.querySelector(".card-favorite").getBoundingClientRect();
+        return box.width > 0 && box.left > favorite.right && getComputedStyle(link).opacity === "1" &&
+          getComputedStyle(link).pointerEvents !== "none" && link.href.includes("download=1");
+      })));
+    };
+    await checkDownloads();
     await page.click("#toggle-details");
+    await checkDownloads();
     assert.ok(await page.locator(".photo-details").first().isVisible());
     await page.click("#toggle-details");
     assert.equal(await page.locator(".photo-details").first().isVisible(),false);
