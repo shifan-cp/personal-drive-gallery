@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { validateUploadBatch } from "../public/upload-validation.js";
+import { validateUploadBatch } from "../public/shared/upload-validation.js";
 
 const gb = 1024 ** 3;
 const photo = size => ({ type: "image/jpeg", size });

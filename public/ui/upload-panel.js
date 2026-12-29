@@ -1,5 +1,5 @@
-import { formatFileSize } from "./timeline-dates.js";
-import { validateUploadBatch } from "./upload-validation.js";
+import { formatFileSize } from "../shared/timeline-dates.js";
+import { validateUploadBatch } from "../shared/upload-validation.js";
 
 let active;
 export function hasPendingUpload() {

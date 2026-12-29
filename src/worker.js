@@ -1,21 +1,21 @@
-import { reserveFileId, recoverUpload, finishUpload } from "./upload-recovery.js";
-import { refreshStep, RefreshBusy, RefreshTimeout } from "./gallery-sync.js";
-import { readGalleryPage } from "./gallery-pages.js";
-import { duplicateList, indexPreviews, reviewPair } from "./duplicates.js";
-import { whatsappFilenameCaptureDate } from "../public/timeline-dates.js";
-import { validateUploadBatch } from "../public/upload-validation.js";
+import { b64url, parseCookies, signSession, verifySignedPayload, cookieHeader } from "./auth/session.js";
+import { reserveFileId, recoverUpload, finishUpload } from "./uploads/upload-recovery.js";
+import { refreshStep, RefreshBusy, RefreshTimeout } from "./catalog/gallery-sync.js";
+import { readGalleryPage } from "./catalog/gallery-pages.js";
+import { whatsappFilenameCaptureDate } from "../public/shared/timeline-dates.js";
+import { validateUploadBatch } from "../public/shared/upload-validation.js";
 import {
   cameraFilenameCaptureDate,
   parseDriveDate,
   readImageCaptureDate,
   readVideoCaptureDate
-} from "./media-dates.js";
+} from "./catalog/media-dates.js";
 import {
   normalizeGmailAddress,
   parseAdminEmails,
   resolveGoogleName,
   verifyGoogleIdToken
-} from "./google-auth.js";
+} from "./auth/google-auth.js";
 
 const encoder = new TextEncoder();
 let cachedDriveToken = null;
@@ -54,51 +54,6 @@ export function parseServiceAccountJson(value) {
   } catch {
     throw new Error("SERVICE_ACCOUNT_JSON is not valid JSON");
   }
-}
-function b64url(input) {
-  const bytes = typeof input === "string" ? encoder.encode(input) : input;
-  let binary = "";
-  for (const b of bytes) binary += String.fromCharCode(b);
-  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/g, "");
-}
-function parseCookies(request) {
-  const result = {};
-  for (const part of (request.headers.get("Cookie") || "").split(";")) {
-    const i = part.indexOf("=");
-    if (i > 0) result[part.slice(0, i).trim()] = part.slice(i + 1).trim();
-  }
-  return result;
-}
-async function hmacKey(secret) {
-  return crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
-}
-async function signSession(payload, secret) {
-  const body = b64url(JSON.stringify(payload));
-  const key = await hmacKey(secret);
-  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(body)));
-  return `${body}.${b64url(signature)}`;
-}
-async function verifySignedPayload(token, secret) {
-  if (typeof token !== "string" || !token || !secret) return null;
-  const parts = token.split(".");
-  if (parts.length !== 2) return null;
-  try {
-    const key = await hmacKey(secret);
-    const sig = Uint8Array.from(atob(parts[1].replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - parts[1].length % 4) % 4)), c => c.charCodeAt(0));
-    const valid = await crypto.subtle.verify("HMAC", key, sig, encoder.encode(parts[0]));
-    if (!valid) return null;
-    const body = parts[0].replaceAll("-", "+").replaceAll("_", "/");
-    const padded = body + "=".repeat((4 - body.length % 4) % 4);
-    const bytes = Uint8Array.from(atob(padded), c => c.charCodeAt(0));
-    const payload = JSON.parse(new TextDecoder().decode(bytes));
-    return payload.exp > Math.floor(Date.now() / 1000) ? payload : null;
-  } catch {
-    return null;
-  }
-}
-function cookieHeader(name, value, maxAge, request, sameSite = "Strict") {
-  const secure = new URL(request.url).protocol === "https:" ? " Secure;" : "";
-  return `${name}=${value}; Path=/; HttpOnly;${secure} SameSite=${sameSite}; Max-Age=${maxAge}`;
 }
 function corsHeaders(request) {
   // Same-origin deployment is recommended. No permissive CORS is enabled.
@@ -531,9 +486,15 @@ async function refreshAlbum(env, ctx, job, afterUpload = false) {
   } catch (error) {
     if (error instanceof RefreshBusy) return {status:"busy", message:"A refresh is already in progress. The saved album is still available. Try again shortly."};
     console.warn("Album refresh failed", error);
+    if (dailyReadLimit(error)) throw error;
     if (error instanceof RefreshTimeout) return {status:"timeout", message:"Drive took too long to respond. Your saved album is unchanged. Try refreshing again."};
     return {status:"failed", message:"Could not refresh from Drive. Showing the saved album. Try again later."};
   }
+}
+
+function dailyReadLimit(error) {
+  return /daily row read limit/i.test(error?.message) ||
+    /daily row read limit/i.test(error?.cause?.message);
 }
 
 function refreshResponse(result) {
@@ -805,19 +766,6 @@ export function contentDispositionFilename(name) {
   );
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
-async function scanDuplicates(env) {
-  let token;
-  return indexPreviews(env.DB, async (id,checksum) => {
-    token ??= await getDriveAccessToken(env);
-    const file = await getMediaFileInGallery(token,env.DRIVE_FOLDER_ID,id);
-    if (!file?.thumbnailLink || (file.sha256Checksum || file.md5Checksum)!==checksum) throw new Error("No current preview");
-    const url = resizePreview(file.thumbnailLink,"=s72");
-    const response = await fetch(url,{headers:{authorization:`Bearer ${token}`}});
-    if (!response.ok || Number(response.headers.get("content-length"))>262144) throw new Error("Preview unavailable");
-    return response.arrayBuffer();
-  });
-}
-
 export function largePreviewLink(link, full = false, lite = false) {
   return resizePreview(link,full ? "=s0" : lite ? "=s1280" : "=s2560");
 }
@@ -1385,20 +1333,6 @@ export default {
         return json({ photos: rows.map(publicCachedFile), summary, page, pendingFiles, refreshFailed, refresh });
       }
 
-      if (url.pathname === "/api/admin/duplicates") {
-        if (!await requireAdmin(request,env)) return json({error:"Unauthorized"},401);
-        if (request.method === "GET") {
-          const offset = Number(url.searchParams.get("offset"));
-          if (!Number.isSafeInteger(offset) || offset<0) return json({error:"Invalid page"},400);
-          return json(await duplicateList(env.DB,offset,url.searchParams.get("type")));
-        }
-        if (request.method !== "POST") return json({error:"Unsupported method"},405);
-        if (!request.headers.get("content-type")?.startsWith("application/json")) return json({error:"Expected JSON"},400);
-        const body = await request.json().catch(()=>null);
-        if (!await reviewPair(env.DB,body)) return json({error:"Pair changed. Reload the list."},409);
-        return json({ok:true});
-      }
-
       if (url.pathname === "/api/admin/media") {
         const admin = await requireAdmin(request, env);
         if (!admin) return json({ error: "Unauthorized" }, 401);
@@ -1446,18 +1380,24 @@ export default {
       return json({ error: "Not found" }, 404);
     } catch (error) {
       console.error(error);
+      if (dailyReadLimit(error)) {
+        const now = new Date();
+        const reset = new Date(now);
+        reset.setUTCHours(24, 0, 0, 0);
+        return json({
+          error: "The gallery reached its daily database read limit. Try again after 5:30 AM IST (midnight UTC)."
+        }, 503, {"retry-after": String(Math.ceil((reset - now) / 1000))});
+      }
       return json({ error: "Server error. Check Worker logs and configuration." }, 500);
     }
   },
   async scheduled(_event, env, ctx) {
     ctx.waitUntil((async () => {
       try {
-        if (_event.cron === "4-59/5 * * * *") {
-          await scanDuplicates(env);
-        } else if (_event.cron === "2-59/5 * * * *") {
+        if (_event.cron === "2-59/5 * * * *") {
           const resumed = await runRefreshStep(env, undefined, {recoveryOnly:true});
           if (!resumed) await scanPendingDates(env);
-        } else await runRefreshStep(env);
+        } else if (_event.cron === "30 */2 * * *") await runRefreshStep(env);
       } catch (error) {
         if (error instanceof RefreshBusy) return;
         console.warn("Scheduled gallery update failed", error);

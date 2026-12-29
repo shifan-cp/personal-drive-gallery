@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { applyGalleryMigrations, localD1 } from "../test-support/gallery-db.js";
-import { PAGE_SIZE, readGalleryPage } from "../src/gallery-pages.js";
+import { PAGE_SIZE, readGalleryPage } from "../src/catalog/gallery-pages.js";
 import { scanPendingDates, syncMediaMetadata, runRefreshStep } from "../src/worker.js";
 
 function setup(t) {

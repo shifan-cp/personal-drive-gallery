@@ -30,3 +30,37 @@ test("only public shell files are cached, never sign-in URLs, API data or privat
   assert.deepEqual(fetched, ["/api/thumbnail/sample", "/api/media/sample", "/app.js?v=42"].map(path => origin+path));
   assert.deepEqual(writes, ["/app.js"]);
 });
+
+test("offline installation includes all startup modules and existing shell assets", async () => {
+  const root = new URL("../public/", import.meta.url);
+  const read = path => readFileSync(new URL(path.slice(1), root), "utf8");
+  let install;
+  const shell = new Set();
+  runInNewContext(read("/sw.js"), {
+    self: {
+      addEventListener(name, handler) { if (name === "install") install = handler; },
+      skipWaiting() {}
+    },
+    caches: { open: async () => ({ addAll(paths) {
+      for (const path of paths) {
+        read(path === "/" ? "/index.html" : path);
+        shell.add(path);
+      }
+    } }) }
+  });
+  let ready;
+  install({ waitUntil(job) { ready = job; } });
+  await ready;
+
+  const modules = new Set();
+  for (const [, src] of read("/index.html").matchAll(/<script[^>]+src="([^"]+)"/g)) {
+    modules.add(src.split("?")[0]);
+  }
+  assert.ok(modules.size);
+  for (const path of modules) {
+    assert.ok(shell.has(path), path + " missing from offline cache");
+    for (const [, specifier] of read(path).matchAll(/from\s+["'](\.[^"']+\.js)["']/g)) {
+      modules.add(new URL(specifier, "https://gallery.test" + path).pathname);
+    }
+  }
+});

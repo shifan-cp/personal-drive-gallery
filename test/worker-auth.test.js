@@ -102,18 +102,12 @@ async function call(path, { method = "GET", cookie, body } = {}, env = testEnvir
   }), env);
 }
 
-test("duplicate review requires administrator access",async t=>{
-  const {DatabaseSync}=await import("node:sqlite");
-  const db=new DatabaseSync(":memory:");
-  t.after(()=>db.close());
-  applyGalleryMigrations(db);
-  const {env}=testEnvironment(["viewer@gmail.com"]);
-  const path="/api/admin/duplicates";
-  const cookie=await sessionCookie("viewer@gmail.com");
-  assert.equal((await call(path,{cookie},env)).status,401);
-  assert.equal((await call(path,{cookie,method:"POST",body:{}},env)).status,401);
-  env.DB=localD1(db);
-  assert.equal((await call(path,{cookie:await sessionCookie("admin-one@gmail.com")},env)).status,200);
+test("retired duplicate routes are unavailable to admins",async ()=>{
+  const {env}=testEnvironment();
+  const cookie=await sessionCookie("admin-one@gmail.com");
+  for (const method of ["GET","POST"]) {
+    assert.equal((await call("/api/admin/duplicates",{cookie,method},env)).status,404);
+  }
 });
 
 test("accepts a service-account JSON string wrapped in single quotes", () => {
@@ -557,6 +551,18 @@ test("visit time survives retries, delayed pulses, and page close without double
   assert.equal((await visit("pulse", {sessionId, elapsed:45})).status, 404);
   assert.equal(db.prepare("SELECT total_seconds FROM website_visit_totals").get().total_seconds, 35);
   assert.equal(db.prepare("SELECT duration_seconds FROM website_visit_sessions").get().duration_seconds, 35);
+});
+
+test("daily D1 read exhaustion reports the reset instead of a Drive failure", async () => {
+  const DB = {prepare() { throw new Error("D1_ERROR: exceeded D1's free tier daily row read limit"); }};
+  const cookie = await sessionCookie("admin-one@gmail.com");
+  for (const path of ["/api/refresh", "/api/admin/media"]) {
+    const response = await call(path, {cookie, method:"POST", body:{action:"refetch"}}, {DB, SESSION_SECRET, ADMIN_EMAILS});
+    assert.equal(response.status, 503);
+    assert.match((await response.json()).error, /5:30 AM IST/);
+    const delay = Number(response.headers.get("Retry-After"));
+    assert.ok(delay > 0 && delay <= 86400);
+  }
 });
 
 test("an active lease reports busy across both refresh routes without contacting Drive", async t => {

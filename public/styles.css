@@ -560,15 +560,6 @@ button, select, .btn { -webkit-tap-highlight-color:transparent; touch-action:man
 
 .login-card .switch-account, .back-signin { display:flex; align-items:center; justify-content:center; width:100%; min-height:44px; font-size:.9rem; color:var(--clay-dark); }
 .upload-panel { width:min(100%, 480px); }
-.duplicate-panel { width:min(100%,680px); }
-.duplicate-panel article { padding:14px 0; border-top:1px solid var(--line); }
-.duplicate-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-bottom:16px; }
-.duplicate-file { display:flex; flex-direction:column; align-items:flex-start; gap:8px; overflow-wrap:anywhere; font-size:.9rem; }
-.duplicate-file img, .duplicate-file video { width:100%; aspect-ratio:4/3; object-fit:contain; background:var(--canvas); border-radius:10px; }
-#pair-type { max-width:100%; padding:8px; margin-bottom:12px; color:var(--ink); background:var(--paper); border:1px solid var(--line); border-radius:8px; }
-.duplicate-file a { color:var(--clay); padding:6px 0; }
-.duplicate-name { user-select:all; }
-.duplicate-actions { display:flex; gap:8px; flex-wrap:wrap; }
 .upload-panel .admin-heading { align-items:center; flex-wrap:wrap; gap:8px; }
 .upload-panel h2 { margin-right:auto; }
 .compact-upload { position:fixed; z-index:9; right:16px; bottom:calc(16px + env(safe-area-inset-bottom)); max-width:calc(100vw - 32px); min-height:44px; box-shadow:0 6px 24px #1f1b1833; }

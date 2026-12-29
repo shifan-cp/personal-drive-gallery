@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chooseProfile } from "../public/experience.js";
+import { chooseProfile } from "../public/ui/experience.js";
 
 test("Auto respects memory, CPU and network limits even with conflicting device hints", () => {
   const fast = { deviceMemory: 8, hardwareConcurrency: 8 };

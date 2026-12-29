@@ -12,7 +12,7 @@ import {
   sortPhotosByMediaDate,
   totalFileSize,
   whatsappFilenameCaptureDate
-} from "../public/timeline-dates.js";
+} from "../public/shared/timeline-dates.js";
 
 test("groups UTC timestamps by their India Standard Time date", () => {
   assert.equal(timelineDayKey("2026-08-30T18:29:59.000Z"), "2026-08-30");

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { dwellTimer } from "../public/thumbnails.js";
+import { dwellTimer } from "../public/ui/thumbnails.js";
 import { gridThumbnailVersion } from "../src/worker.js";
 
 test("scrolling past a thumbnail never accumulates separate intervals", t => {

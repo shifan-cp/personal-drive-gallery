@@ -33,7 +33,7 @@ const server = createServer((req,res) => {
   if (/^\/api\/(media|thumbnail)\//.test(path)) return send("image/png", image);
   if (path.startsWith("/api/")) return json({});
   const file = path === "/" ? "/index.html" : path;
-  if (/^\/[\w.-]+$/.test(file) && types[extname(file)]) {
+  if (/^\/(?:(?:shared|ui)\/)?[\w.-]+$/.test(file) && types[extname(file)]) {
     try { return send(types[extname(file)], readFileSync("public"+file)); } catch {}
   }
   res.writeHead(404).end();
@@ -283,28 +283,7 @@ async function check() {
     await desktop.waitForSelector(".photo-card");
     releaseSummary();
     await desktop.waitForSelector("#manage-access .request-badge", {state:"attached"});
-    let dismissed=false;
-    const pair={exact:false,files:["Original.jpg","WhatsApp image.jpg"].map((name,i)=>({
-      id:i?"second":"first",name,width:i?640:3000,height:i?480:2250,bytes:5000,version:String(i)
-    }))};
-    await desktop.route("**/api/admin/duplicates**",route=>{
-      if(route.request().method()==="POST") {
-        dismissed=route.request().postDataJSON().action==="exclude";
-        return route.fulfill({json:{ok:true}});
-      }
-      return route.fulfill({json:{stats:{indexed:2,total:2,pending:0,deferred:0},pairs:dismissed?[]:[pair]}});
-    });
-    await desktop.click("#gallery-menu");
-    await desktop.click("#review-duplicates");
-    await desktop.waitForSelector('.duplicate-file:has-text("Lower resolution"):has-text("WhatsApp image.jpg")');
-    await desktop.setViewportSize({width:320,height:650});
-    assert.ok(await desktop.locator(".duplicate-panel").evaluate(el=>el.scrollWidth<=el.clientWidth));
-    await desktop.click(".exclude");
-    await desktop.waitForSelector('#pairs:has-text("No matches")');
-    await desktop.click("#undo-pair");
-    await desktop.waitForSelector(".duplicate-file");
-    await desktop.click("#done-review");
-    await desktop.setViewportSize({width:1366,height:768});
+    assert.equal(await desktop.locator("#review-duplicates").count(),0);
     await desktop.locator(".photo").first().click();
     assert.equal(await desktop.locator(".card-offline").count(),0);
     await desktop.keyboard.press("ArrowRight");

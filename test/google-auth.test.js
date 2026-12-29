@@ -10,7 +10,7 @@ import {
   normalizeGmailAddress,
   parseAdminEmails,
   verifyGoogleIdToken
-} from "../src/google-auth.js";
+} from "../src/auth/google-auth.js";
 
 test("normalizes Gmail addresses and rejects other domains", () => {
   assert.equal(normalizeGmailAddress("  Family.Member@Gmail.com "), "family.member@gmail.com");
@@ -78,7 +78,7 @@ test("rejects unverified and non-Gmail Google identities", async () => {
 });
 
 test("profile lookup uses only the verified account and tolerates missing names", async t => {
-  const { resolveGoogleName } = await import("../src/google-auth.js");
+  const { resolveGoogleName } = await import("../src/auth/google-auth.js");
   const identity = { sub: "abc", email: "viewer@gmail.com", name: null };
   let profile = { ...identity, email_verified: true, given_name: "Test", family_name: "Viewer" };
   const mock = t.mock.method(globalThis, "fetch", async () => {

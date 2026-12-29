@@ -2,6 +2,8 @@
 
 # Little Moments
 
+Maintained by [shifan-cp](https://github.com/shifan-cp) ? [Deployment](#deployment) ? [Project map](#project-map)
+
 **A private baby album on your own Google Drive, shared with the people you choose.**
 
 Grandma caught the first giggle on video. You took the birthday photos. Little Moments brings them together in one timeline so the people closest to your baby can watch them grow, even from far away.
@@ -199,14 +201,19 @@ Open the local address printed by Wrangler. Sign in as an administrator and use 
 
 The active [migrations/](migrations/) start with the `0013` baseline. Apply all pending migrations in order, including `0018_gallery_pages.sql` for paging and monthly totals and `0019_camera_dates.sql` for camera filename ordering and the pending-date index. Apply `0020_sync.sql` and `0021_refresh_progress.sql` before deploying the Worker. They add staging, coordination and resumable Drive scans in the existing D1 database. The [archived migrations](archive/migrations-0001-0012/) are historical fixtures for upgrade tests. Leave them outside the active migration directory.
 
-Both `npm run dev` and `npm run deploy` run [prepare-player.js](prepare-player.js) first. It copies the pinned [libmedia player](https://github.com/zhaohappy/libmedia/tree/v1.4.0) and license, downloads missing WebAssembly modules and verifies their SHA-256 checksums. The first build needs network access. If invoking Wrangler directly, run `node prepare-player.js` first. The generated `public/player/` directory is ignored by Git.
+Both `npm run dev` and `npm run deploy` run [scripts/prepare-player.js](scripts/prepare-player.js) first. It copies the pinned [libmedia player](https://github.com/zhaohappy/libmedia/tree/v1.4.0) and license, downloads missing WebAssembly modules and verifies their SHA-256 checksums. The first build needs network access. If invoking Wrangler directly, run `node scripts/prepare-player.js` first. The generated `public/player/` directory is ignored by Git.
+
+Migration `0025` retires the duplicate scanner by removing its queue triggers and video duration index. Keep migrations `0022` through `0024` in sequence. Existing decisions and favorite checksums remain in D1.
 
 ## Testing
 
 ```powershell
 npm.cmd test
+npm.cmd run build
 npm.cmd audit
 ```
+
+The build prepares the player and bundles the Worker in dry-run mode using your local Wrangler configuration. Run `npm.cmd run test:budget` for a separate D1 usage simulation with temporary local data.
 
 If the environment prevents Node from spawning test processes, run the suite in one process.
 
@@ -228,7 +235,7 @@ The compatibility suite uses desktop and touch layouts, simulates standalone mod
 For the extended browser checks, install Microsoft Edge. The project includes Playwright Core in its development dependencies.
 
 ```powershell
-node test-support/offline-smoke.cjs
+npm.cmd run test:browser
 ```
 
 The [browser test](test-support/offline-smoke.cjs) starts a loopback server with synthetic media and simulated API responses. It checks a simulated 100,000-item album under 4× CPU throttling, a 500-item grid, cache clearing, touch and keyboard navigation, responsive layouts, Back and Forward, offline restart, reconnect during playback, cross-window removal and sign-out, and access-request confirmation after reload. It simulates installed mode in Edge. Real-device installation, Google consent and delivery of approval emails require separate checks.
@@ -254,27 +261,14 @@ After deployment, verify the sign-in page, `/manifest.webmanifest`, icons and `/
 
 ## Operations
 
-### Review duplicate photos and videos
-
-Open **Menu → Duplicate review** as an administrator. **Identical content** means the Drive checksums match, even for renamed files. **Possible duplicate** means two small Drive previews look similar. This can catch compressed messaging-app copies. Videos use a single preview frame and a duration check when available. Crops, edits, missing thumbnails and different video frames can lead to misses. Similar shots can be different moments.
-
-Compare both originals before choosing which to keep. Resolution and size are clues. A larger file can be an upscale, and a video may have different audio. **Copy filename** helps you locate the copy on your phone. **Open in Drive** targets that specific file and requires its own Drive permissions. The gallery never deletes either file. If you remove one from Drive, the pair disappears after the next successful full sync. Use **Menu → Refresh album** to start one sooner, then reopen the list.
-
-**Not a duplicate** hides that pair for all admins. **Undo last dismissal** is available during the review session. A rename keeps the decision, while replacement content is evaluated again.
-
-Choose **Video review** to include clips with identical durations or those within 100 ms with the same capture day and similar aspect ratios. These timing leads may be unrelated. Use **Play video** on both sides to check the footage and audio before deciding.
-
-Both video review filters compare clips dated no more than seven calendar days apart in India, including the same day. Choose **Videos within 7 days** for pairs whose durations differ by at most 100 ms. This view works before previews finish scanning and includes different filenames and resolutions.
-
-Apply `0022_duplicates.sql` and `0023_video_review.sql` before deploying. The first complete sync backfills checksums. The scheduled scanner prioritizes up to five videos per batch and compares small JPEG previews in the Worker, storing only signatures and review data in D1. Unavailable previews retry after a day. Files lacking Drive checksums are excluded.
-
 ### Sync and timeline dates
+
+Migration 0025 disables preview indexing. Drive checksums remain available for restoring favorites after reuploads. Run `node test-support/d1-budget.mjs` to measure one initial import and 24 unchanged syncs of 2,000 synthetic files locally.
 
 | Worker cron in UTC | Job |
 | --- | --- |
 | `30 */2 * * *` | Start or continue a scan on even hours in India Standard Time. |
 | `2-59/5 * * * *` | Continue an unfinished scan every five minutes, starting at minute 2. When idle, check up to two embedded capture dates. |
-| `4-59/5 * * * *` | Process up to six pending duplicate previews every five minutes, starting at minute 4. |
 
 ### Refresh and Free plan usage
 
@@ -325,12 +319,15 @@ Online playback streams originals with byte-range support. If a photo cannot be 
 | --- | --- |
 | [wrangler.example.jsonc](wrangler.example.jsonc) | Template for asset and database bindings, logging and schedules |
 | [src/worker.js](src/worker.js) | OAuth, sessions, access requests, Drive integration, uploads, media streaming, analytics and schedules |
-| [src/google-auth.js](src/google-auth.js) | Gmail identity and ID token checks |
-| [src/gallery-pages.js](src/gallery-pages.js) | D1 cursor pagination, filters and totals |
-| [src/media-dates.js](src/media-dates.js) and [public/timeline-dates.js](public/timeline-dates.js) | Metadata extraction, filename dates, sorting and IST display |
+| [src/auth/session.js](src/auth/session.js) | Signed sessions, OAuth state and cookies |
+| [src/catalog/gallery-sync.js](src/catalog/gallery-sync.js) | Resumable Drive scans and refresh coordination |
+| [src/uploads/upload-recovery.js](src/uploads/upload-recovery.js) | Upload reservations and recovery |
+| [src/auth/google-auth.js](src/auth/google-auth.js) | Gmail identity and ID token checks |
+| [src/catalog/gallery-pages.js](src/catalog/gallery-pages.js) | D1 cursor pagination, filters and totals |
+| [src/catalog/media-dates.js](src/catalog/media-dates.js) and [public/shared/timeline-dates.js](public/shared/timeline-dates.js) | Metadata extraction, filename dates, sorting and IST display |
 | [public/app.js](public/app.js) and [public/styles.css](public/styles.css) | Sign-in, gallery, viewer, uploads and admin UI |
-| [public/upload-validation.js](public/upload-validation.js) | Shared file type and size checks |
+| [public/shared/upload-validation.js](public/shared/upload-validation.js) | Shared file type and size checks |
 | [public/install.js](public/install.js), [manifest](public/manifest.webmanifest) and [service worker](public/sw.js) | Installation, icons and public shell caching |
-| [public/thumbnails.js](public/thumbnails.js) and [public/offline.js](public/offline.js) | Device storage, visibility timers and cross-window changes |
-| [public/play-movie.js](public/play-movie.js) and [prepare-player.js](prepare-player.js) | Online video fallback and generated player assets |
+| [public/ui/thumbnails.js](public/ui/thumbnails.js) and [public/ui/offline.js](public/ui/offline.js) | Device storage, visibility timers and cross-window changes |
+| [public/play-movie.js](public/play-movie.js) and [scripts/prepare-player.js](scripts/prepare-player.js) | Online video fallback and generated player assets |
 | [test-support/](test-support/) | Local D1 adapter, migration helpers and browser smoke test |

@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { applyGalleryMigrations, localD1 } from "../test-support/gallery-db.js";
-import { recoverUpload } from "../src/upload-recovery.js";
-import { savedFiles } from "../public/offline.js";
+import { recoverUpload } from "../src/uploads/upload-recovery.js";
+import { savedFiles } from "../public/ui/offline.js";
 
 test("offline storage retries after a temporary open failure", async t => {
   let opens = 0;

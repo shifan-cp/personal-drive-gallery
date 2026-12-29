@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { captureDate, contentDispositionFilename } from "../src/worker.js";
-import { cameraFilenameCaptureDate, parseExifCaptureDate, parseMediaDate, parseVideoCreationDate } from "../src/media-dates.js";
+import { cameraFilenameCaptureDate, parseExifCaptureDate, parseMediaDate, parseVideoCreationDate } from "../src/catalog/media-dates.js";
 
 test("uses a valid Drive capture date before the creation date", () => {
   assert.equal(
